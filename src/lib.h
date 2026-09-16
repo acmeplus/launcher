@@ -21,7 +21,7 @@ constexpr Col hex(unsigned c, Uint8 a = 255) {
 }
 
 inline Col lerpCol(Col a, Col b, double t) {
-    auto m = [](Uint8 x, Uint8 y) { return (Uint8)(x + (y - x) * t + 0.5); };
+    auto m = [t](Uint8 x, Uint8 y) { return (Uint8)(x + (y - x) * t + 0.5); };
     return Col{m(a.r, b.r), m(a.g, b.g), m(a.b, b.b), (Uint8)(a.a + (b.a - a.a) * t + 0.5)};
 }
 
@@ -47,6 +47,8 @@ inline Col hsl(double hdeg, double s, double l) {
 
 inline double clampd(double v, double lo, double hi) { return std::clamp(v, lo, hi); }
 inline int clampi(int v, int lo, int hi) { return std::clamp(v, lo, hi); }
+// Wrap any integer (negative included) into [0, n)
+inline int wrapIndex(int i, int n) { return ((i % n) + n) % n; }
 inline double lerp(double a, double b, double t) { return a + (b - a) * t; }
 // exponential approach; frame-rate independent
 inline double damp(double cur, double target, double rate, double dt) {
@@ -169,6 +171,46 @@ inline std::vector<std::string> listDir(const std::string& dir) {
     }
     closedir(d);
     return out;
+}
+
+inline bool startsWith(const std::string& s, const std::string& prefix) {
+    return s.size() >= prefix.size() && s.compare(0, prefix.size(), prefix) == 0;
+}
+
+inline bool isHidden(const std::string& name) {
+    return startsWith(name, ".");
+}
+
+// Strip country/language suffixes: "Game (USA)" -> "Game", "Game (En Fr De)" -> "Game"
+inline std::string stripRegionSuffix(const std::string& s) {
+    std::string r = s;
+    size_t paren = r.find_last_of('(');
+    if (paren != std::string::npos) {
+        // Check if the content inside parentheses looks like a region/language tag
+        size_t close = r.find(')', paren);
+        if (close != std::string::npos && close > paren + 1) {
+            std::string inside = lower(trim(r.substr(paren + 1, close - paren - 1)));
+            // Common region/language tags
+            static const std::vector<std::string> regionTags = {
+                "usa", "jpn", "eur", "aus", "fra", "spa", "ita", "deu", "por", "nld",
+                "swe", "dan", "fin", "nor", "chs", "cht", "kor", "hkg", "twn",
+                "en", "fr", "es", "de", "it", "pt", "ja", "ko", "zh",
+                "en fr", "en es", "en de", "en fr de", "en es fr de",
+                "en fr de it", "en es fr de it", "en fr de it ja",
+                "en es fr de it ja", "en fr de es it",
+                "multi", "multi-language", "world",
+                "v1.0", "v1.1", "v1.2", "v2.0", "v2.1",
+                "rev 1", "rev 2", "final", "retail", "non-dumped"
+            };
+            for (auto& tag : regionTags) {
+                if (inside == tag) {
+                    r = trim(r.substr(0, paren));
+                    break;
+                }
+            }
+        }
+    }
+    return r;
 }
 
 // ================================================================== hash

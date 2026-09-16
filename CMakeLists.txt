@@ -14,4 +14,4 @@ add_executable(launcher src/main.cpp)
 
 target_include_directories(launcher PRIVATE ${SDL2_INCLUDE_DIRS} ${SDL2_IMAGE_INCLUDE_DIRS} ${SDL2_TTF_INCLUDE_DIRS})
 target_link_directories(launcher PRIVATE ${SDL2_LIBRARY_DIRS} ${SDL2_IMAGE_LIBRARY_DIRS} ${SDL2_TTF_LIBRARY_DIRS})
-target_link_libraries(launcher PRIVATE ${SDL2_LIBRARIES} ${SDL2_IMAGE_LIBRARIES} ${SDL2_TTF_LIBRARIES})
+target_link_libraries(launcher PRIVATE SDL2 SDL2_image SDL2_ttf SDL2main)
