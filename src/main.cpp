@@ -9,6 +9,7 @@
 #include "lib.h"
 #include "config.h"
 #include "alias.h"
+#include "menu.h"
 
 // ================================================================== config
 
@@ -604,6 +605,8 @@ struct AppState {
         int lastIdx = -1;
         enum class State { Waiting, Scrolling, Paused, Resetting } state = State::Waiting;
     } marquee;
+
+    Menu menu;
 };
 
 struct GridGeom {
@@ -1149,6 +1152,8 @@ if (shadowOn) {
             firstSlot = std::max(firstSlot, 0);
             lastSlot = std::min(lastSlot, totalItems - 1);
         }
+        SDL_Rect hClip{hX, hY, hW, hH};
+        SDL_RenderSetClipRect(ui.getRenderer(), &hClip);
         for (int slot = firstSlot; slot <= lastSlot; ++slot) {
             int romIdx = wrapIndex(slot, totalItems);
             float itemX = (float)startX + ((float)slot - st.scrollAnimX) * (float)(coverW + gap);
@@ -1202,7 +1207,8 @@ if (shadowOn) {
               }
               ui.textFit(drawX + drawW / 2, textY, drawW, name, textSz, hex(hColor), Face::BODY, Align::CENTER);
           }
-           uint32_t arrowCol = cfg.themeLayout.arrowColor;
+          SDL_RenderSetClipRect(ui.getRenderer(), nullptr);
+          uint32_t arrowCol = cfg.themeLayout.arrowColor;
            if (st.curSysConfig) {
                auto sysIt = cfg.systemThemeLayouts.find(st.curSysConfig->name);
                if (sysIt != cfg.systemThemeLayouts.end()) {
@@ -1228,6 +1234,7 @@ if (shadowOn) {
 // Update UI state based on input
 static void updateUI(AppState& st, const InputFrame& in, AppConfig& cfg) {
     if (!in.any()) return;
+    if (st.menu.isVisible()) return;
     if (in.back) {
         if (st.mode == AppState::Mode::RomList) {
             st.mode = AppState::Mode::Systems;
@@ -1541,10 +1548,30 @@ int main(int argc, char** argv) {
                 running = false;
                 break;
             case SDL_KEYDOWN:
+                if (appState.menu.isVisible()) {
+                    if (e.key.keysym.sym == SDLK_ESCAPE) {
+                        if (appState.menu.showPowerMenu()) {
+                            appState.menu.clearPowerMenu();
+                        } else {
+                            appState.menu.toggle();
+                        }
+                    } else if (e.key.keysym.sym == SDLK_m) appState.menu.toggle();
+                    else {
+                        int key = 0; // default: up
+                        if (e.key.keysym.sym == SDLK_UP) key = 0;
+                        else if (e.key.keysym.sym == SDLK_DOWN) key = 1;
+                        else if (e.key.keysym.sym == SDLK_RETURN || e.key.keysym.sym == SDLK_KP_ENTER || e.key.keysym.sym == SDLK_SPACE) key = 2;
+                        else break;
+                        appState.menu.handleInput(key);
+                    }
+                    break;
+                }
                 if (e.key.keysym.sym == SDLK_ESCAPE) running = false;
+                else if (e.key.keysym.sym == SDLK_m) appState.menu.toggle();
                 else processKeydown(e.key.keysym.sym, keyIn, dt);
                 break;
             case SDL_KEYUP: {
+                if (appState.menu.isVisible()) break;
                 SDL_Keycode sym = e.key.keysym.sym;
                 int selIdx = (int)RepeatBtn::Select;
                 int backIdx = (int)RepeatBtn::Back;
@@ -1604,6 +1631,7 @@ int main(int argc, char** argv) {
         SDL_RenderClear(ren);
         drawScene(ren, cfg, scene, in);
         drawUI(cfg, appState, ui, dt, cfg.baseDir);
+        appState.menu.render(ui);
         SDL_RenderPresent(ren);
     }
 
