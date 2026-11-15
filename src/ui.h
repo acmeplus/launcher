@@ -66,10 +66,11 @@ struct UI {
             fontNote = "TTF_Init failed";
             return false;
         }
-        // Load fonts from "assets" or "assets/fonts" directory
-        std::string fontsDir = joinPath(baseDir, "fonts");
-        std::string assetsDir = baseDir;
-        if (!isDirectory(fontsDir)) fontsDir = assetsDir;
+        // Load fonts from "assets", "assets/fonts" or "fonts" directory under baseDir
+        std::string fontsDir = joinPath(baseDir, "assets");
+        if (isDirectory(joinPath(fontsDir, "fonts"))) fontsDir = joinPath(fontsDir, "fonts");
+        if (!isDirectory(fontsDir)) fontsDir = joinPath(baseDir, "fonts");
+        if (!isDirectory(fontsDir)) fontsDir = baseDir;
         std::vector<std::string> files = listDir(fontsDir);
         std::string displayFont, bodyFont;
         for (auto& f : files) {
@@ -188,6 +189,11 @@ struct UI {
         frame(x, y, w, h, border, bw);
     }
 
+    void line(int x0, int y0, int x1, int y1, Col c) {
+        SDL_SetRenderDrawColor(ren, c.r, c.g, c.b, c.a);
+        SDL_RenderDrawLine(ren, x0, y0, x1, y1);
+    }
+
     int textW(const std::string& s, int size, Face f) {
         TTF_Font* ff = font(f, size);
         if (!ff) return (int)s.size() * size / 2;
@@ -224,7 +230,7 @@ struct UI {
         } else {
             TTF_Font* ff = font(f, size);
             if (!ff) return;
-            SDL_Surface* surf = TTF_RenderUTF8_Blended(ff, s.c_str(), {c.r, c.g, c.b, c.a});
+            SDL_Surface* surf = TTF_RenderUTF8_Blended(ff, s.c_str(), {c.r, c.g, c.b, 255});
             if (!surf) return;
 tex = SDL_CreateTextureFromSurface(ren, surf);
             if (tex) SDL_SetTextureScaleMode(tex, SDL_ScaleModeNearest);
@@ -239,6 +245,11 @@ tex = SDL_CreateTextureFromSurface(ren, surf);
             }
         }
         if (!tex) return;
+        // The cache key carries no alpha, so the glyph texture is always rendered
+        // opaque and the transparency is applied here. Baking the alpha into the
+        // texture would freeze a half-faded caption/description: the faded-in
+        // version would reuse the dim texture cached during the crossfade.
+        SDL_SetTextureAlphaMod(tex, c.a);
         int drawX = x;
         if (a == Align::CENTER) drawX = x - tw / 2;
         else if (a == Align::RIGHT) drawX = x - tw;

@@ -1,17 +1,52 @@
 #include <SDL.h>
 
+#include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <ctime>
 #include <fstream>
+#include <malloc.h>
 #include <string>
+#include <thread>
 #include <unordered_map>
+#include <vector>
+#include <atomic>
 
 #include "lib.h"
 #include "config.h"
 #include "alias.h"
+#include "metadata.h"
+#include "launch.h"
 #include "menu.h"
+#include "view.h"
 
 // ================================================================== config
+
+// Button layout for pads SDL has no game-controller mapping for (knulli's
+// onboard pads are plain joysticks as far as SDL is concerned). -1 means
+// "not set": config.ini [controller] overrides are merged over the built-in
+// layout of the device that is connected.
+struct ControllerMap {
+    int a = -1, b = -1, x = -1, y = -1;
+    int start = -1, select = -1;
+    int l1 = -1, r1 = -1, l2 = -1, r2 = -1;
+    int up = -1, down = -1, left = -1, right = -1;   // d-pad exposed as buttons
+    int axisX = -1, axisY = -1;                      // stick / d-pad exposed as axes
+    // Some arcade pads report the stick with the opposite polarity of SDL's
+    // convention (positive = right/down). Flip the axis when needed (-1 unset).
+    int invertX = -1, invertY = -1;
+};
+
+// What the header shows in the top-right corner: Wi-Fi, battery, clock.
+// How the values are gathered is in the status section further down.
+struct SystemStatus {
+    int battery = -1;         // -1 = the system reports no battery
+    bool charging = false;
+    bool wifi = false;
+    std::string wifiName;     // interface the verdict came from
+    std::string clock = "--:--";
+};
 
 struct AppConfig {
     int logicalW = 640;
@@ -19,30 +54,170 @@ struct AppConfig {
     int windowScale = 2;  // window is logical * scale
     std::string romsDir = "roms";
     std::string baseDir = ""; // base directory (app directory)
+    bool displayFromConfig = false; // [display] width/height given in config.ini
     std::string defaultCoverDir = "media";
+    std::vector<std::string> defaultArtOrder;      // [settings] coverStyle: art kinds to prefer, in order
+    std::string coresDir = "";                     // [settings] coresDir: folder holding <core>_libretro.so
     std::string themeFile = "theme.ini"; // theme layout config file
     std::string backgroundDir = "backgrounds"; // folder holding theme images (relative to the app dir; default "backgrounds")
+    std::string systemArtDir = "";             // folder of per-system console art ("logo.png" per subdir or <system>.png)
     std::string defaultBackground = "";        // global default theme name (empty = procedural gradient)
+    std::string systemsBackground = "";        // systems view background (empty = use defaultBackground)
+    bool systemsGridStart = false;             // [systems] view = grid: start on the grid, not the strip
     Uint8 backgroundOverlay = 100;             // dim overlay alpha drawn over theme image (0..255)
     SystemMap systems;    // parsed system configs
     ThemeLayout themeLayout; // global theme layout (list, cover, info areas)
     std::unordered_map<std::string, SystemThemeConfig> systemThemeLayouts; // per-system theme layouts
+    ControllerMap controller;   // raw-joystick button layout (config.ini [controller])
+    // Header status indicators (config.ini [status]); -1 means "auto-detect".
+    bool statusVisible = true;
+    int statusBattery = -1;     // forced battery percentage (boards with no sysfs battery)
+    int statusWifi = -1;        // 1 = connected, 0 = disconnected
+    std::string wifiInterface;  // interface to report in the debug trace
+    bool showHints = true;      // controller hint bar at the bottom of every view
+    // Gamelist description of the selected rom (config.ini [settings] descriptions).
+    // Off = the description block under the selected cover / beside the cover column
+    // is not drawn at all.
+    bool showDescriptions = true;
+    // Horizontal rom strip: "selected" prints only the current title, in a larger
+    // font (config.ini [settings] stripLabels = selected); "all" (the knulli default)
+    // prints a small label under every tile. Tiles without cover art always keep
+    // their name - there the name is the tile.
+    bool stripLabelsSelectedOnly = false;
+    // How fast the strip caption and the description crossfade when the selection
+    // changes (4.0 = about a quarter of a second). --fade-rate slows it down so a
+    // transition can be inspected frame by frame.
+    float fadeRate = 4.0f;
+    // How long the strip waits after a selection change before the description
+    // starts fading in, so the caption is readable first (config.ini descDelay).
+    float descDelay = 0.5f;
+    // A description longer than the viewport scrolls up in a loop
+    // (config.ini descScroll = 1): the first lines hold for descScrollHold seconds,
+    // the text then slides up at descScrollSpeed px/s until the last line fits,
+    // holds for descScrollHold seconds again, and the cycle restarts at the top.
+    bool descScroll = true;
+    float descScrollSpeed = 12.0f;
+    float descScrollHold = 1.0f;
+    // Global output level (config.ini [settings] volume, 0..100). /dev/sound has
+    // no volume ioctl, so the level is applied by the gain stage the RetroArch
+    // OSS driver carries; the launcher mirrors it into volume.ini next to
+    // config.ini and the driver re-reads it while a game is running.
+    int volume = 100;
+    bool volumeMuted = false;
+    LaunchSettings launch;      // how a rom is started (config.ini [launch])
+    // Three independent text scales (config.ini [settings], and the USER INTERFACE
+    // menu card). Each board's panel is different, so the type is tuned by role
+    // rather than by one global factor:
+    //   titleScale  - rom labels, descriptions and the metadata block
+    //   chromeScale - the header (system name, clock, battery, Wi-Fi) and the hint bar
+    //   menuScale   - the menu and the view card
+    float titleScale = 1.0f;
+    float chromeScale = 1.0f;
+    float menuScale = 1.0f;
+    // UI accent/highlight used by the menu and view panels. config.ini accepts a
+    // preset name or a 6-digit RGB hex value; the USER INTERFACE card cycles presets.
+    uint32_t highlightColor = 0xF7D647;  // yellow
 };
 
-static void parseDisplay(const std::string& baseDir, AppConfig& cfg) {
-    std::string sysPath = joinPath(baseDir, "[display].width");
-    std::string hPath = joinPath(baseDir, "[display].height");
-    if (fileExists(sysPath)) {
-        std::ifstream f(sysPath);
-        if (f >> cfg.logicalW) {}
-    }
-    if (fileExists(hPath)) {
-        std::ifstream f(hPath);
-        if (f >> cfg.logicalH) {}
-    }
+// Text size for one of the three roles. Every size is a fraction of the logical
+// height (so it follows the panel resolution) multiplied by the scale of the role
+// it belongs to: titles, header/hint chrome, or the menu.
+static inline int fontPx(const AppConfig& cfg, double frac, float scale) {
+    return std::max(1, (int)std::lround(cfg.logicalH * frac * scale));
 }
 
-static void parseRomsDir(const std::string& baseDir, AppConfig& cfg) {
+// The "app directory" is where config.ini, theme.ini, alias.txt and assets/
+// live. During development the binary is built in build/ and the app directory
+// is the repository root (exeDir/../). When installed by knulli the binary is
+// in /usr/bin and the data in /usr/share/launcher, so the app directory has to
+// be looked for rather than assumed.
+// Order: --base <dir>, LAUNCHER_BASE_DIR, exeDir/../, exeDir, cwd,
+// then the packaged location.
+static std::string resolveBaseDir(const std::string& cliBase) {
+    auto stripSlash = [](std::string p) {
+        while (!p.empty() && p.back() == '/') p.pop_back();
+        return p;
+    };
+
+    std::vector<std::string> candidates;
+    if (!cliBase.empty()) candidates.push_back(cliBase);
+    if (const char* env = getenv("LAUNCHER_BASE_DIR")) candidates.push_back(env);
+
+    std::string exeDir;
+    if (char* base = SDL_GetBasePath()) {
+        exeDir = base;
+        SDL_free(base);
+        exeDir = stripSlash(exeDir);
+    }
+    if (!exeDir.empty()) {
+        candidates.push_back(exeDir + "/..");   // dev layout: build/launcher
+        candidates.push_back(exeDir);          // data shipped next to the binary
+    }
+    candidates.push_back(".");
+    candidates.push_back("/usr/share/launcher");
+
+    for (const auto& c : candidates) {
+        if (fileExists(joinPath(c, "config.ini")))
+            return stripSlash(c) + "/";
+    }
+    return stripSlash(exeDir) + "/../";
+}
+
+static void parseDisplay(const std::string& baseDir, AppConfig& cfg) {
+    auto ini = parseIni(joinPath(baseDir, "config.ini"));
+    auto it = ini.find("display");
+    if (it == ini.end()) return;
+    auto& d = it->second;
+    if (d.count("width"))  { cfg.logicalW = clampi(std::atoi(d["width"].c_str()), 1, 4096); cfg.displayFromConfig = true; }
+    if (d.count("height")) { cfg.logicalH = clampi(std::atoi(d["height"].c_str()), 1, 4096); cfg.displayFromConfig = true; }
+    // Window size = logical size * scale. 1 is what a handheld screen wants.
+    if (d.count("scale")) cfg.windowScale = clampi(std::atoi(d["scale"].c_str()), 1, 4);
+}
+
+// UI highlight colours are written either as a preset name or as a 6-digit RGB
+// hex value, with or without the leading 0x/#.
+static uint32_t parseHighlightColor(const std::string& raw, uint32_t fallback) {
+    std::string s = raw;
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.erase(s.begin());
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n'))
+        s.pop_back();
+    if (s.empty()) return fallback;
+
+    static const std::unordered_map<std::string, uint32_t> presets = {
+        {"yellow",  0xF7D647},
+        {"gold",    0xE9C467},
+        {"orange",  0xE68947},
+        {"red",     0xD9555C},
+        {"green",   0x6BC97A},
+        {"cyan",    0x4EC9C9},
+        {"blue",    0x5B9DF0},
+        {"purple",  0xB073D6},
+        {"white",   0xE8E8E8},
+    };
+
+    for (auto& ch : s) ch = (char)std::tolower((unsigned char)ch);
+    auto preset = presets.find(s);
+    if (preset != presets.end()) return preset->second;
+
+    if (!s.empty() && (s.front() == '#' || (s.size() > 1 && s[0] == '0' && s[1] == 'x'))) {
+        if (s.front() == '#') s.erase(s.begin());
+        else s.erase(s.begin(), s.begin() + 2);
+    }
+    if (s.size() == 6) {
+        bool hex = true;
+        for (char ch : s) {
+            if (!(std::isdigit((unsigned char)ch) ||
+                  (ch >= 'a' && ch <= 'f'))) {
+                hex = false;
+                break;
+            }
+        }
+        if (hex) return (uint32_t)std::strtol(s.c_str(), nullptr, 16);
+    }
+    return fallback;
+}
+
+static void parseSettings(const std::string& baseDir, AppConfig& cfg) {
     cfg.baseDir = baseDir;
     std::string configPath = joinPath(baseDir, "config.ini");
     // Try reading from config.ini instead
@@ -79,14 +254,185 @@ static void parseRomsDir(const std::string& baseDir, AppConfig& cfg) {
                     cfg.defaultCoverDir = coverDir.substr(start, end - start + 1);
                 }
             }
+            if (settings.count("coverStyle") || settings.count("art")) {
+                const std::string& style = settings.count("coverStyle") ? settings["coverStyle"] : settings["art"];
+                cfg.defaultArtOrder = splitList(style);
+            }
+            // Folder the libretro cores live in. When it is given, the View
+            // panel's CORE row only offers cores whose .so is really on the card.
+            if (settings.count("coresDir")) cfg.coresDir = trim(settings["coresDir"]);
+            else if (settings.count("coreDir")) cfg.coresDir = trim(settings["coreDir"]);
+            if (!cfg.coresDir.empty() && cfg.coresDir[0] != '/')
+                cfg.coresDir = joinPath(baseDir, cfg.coresDir);
             if (settings.count("background")) {
                 cfg.defaultBackground = trim(settings["background"]);
             }
             if (settings.count("backgroundDir")) {
                 cfg.backgroundDir = trim(settings["backgroundDir"]);
+                // Relative art folders are relative to the app directory.
+                if (!cfg.backgroundDir.empty() && cfg.backgroundDir[0] != '/')
+                    cfg.backgroundDir = joinPath(baseDir, cfg.backgroundDir);
+            }
+            if (settings.count("systemArtDir")) {
+                cfg.systemArtDir = trim(settings["systemArtDir"]);
+                // Each comma separated root may be relative to the app directory.
+                if (!cfg.systemArtDir.empty()) {
+                    std::string abs;
+                    size_t pos = 0;
+                    while (pos < cfg.systemArtDir.size()) {
+                        size_t comma = cfg.systemArtDir.find(',', pos);
+                        std::string part = trim(cfg.systemArtDir.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos));
+                        if (!part.empty()) {
+                            if (part[0] != '/') part = joinPath(baseDir, part);
+                            abs += (abs.empty() ? "" : ",") + part;
+                        }
+                        if (comma == std::string::npos) break;
+                        pos = comma + 1;
+                    }
+                    cfg.systemArtDir = abs;
+                }
             }
             if (settings.count("backgroundOverlay")) {
                 cfg.backgroundOverlay = (Uint8)clampi(std::atoi(settings["backgroundOverlay"].c_str()), 0, 255);
+            }
+            if (settings.count("systemsBackground")) {
+                cfg.systemsBackground = trim(settings["systemsBackground"]);
+            }
+            // [systems] view = grid starts the front end on the systems grid;
+            // "strip" (the default) keeps the horizontal carousel.
+            auto systemsIt = ini.find("systems");
+            if (systemsIt != ini.end()) {
+                auto v = systemsIt->second.find("view");
+                if (v != systemsIt->second.end()) {
+                    std::string s = lower(trim(v->second));
+                    cfg.systemsGridStart = (s == "grid");
+                }
+            }
+            if (settings.count("hints")) {
+                std::string v = lower(trim(settings["hints"]));
+                cfg.showHints = !(v == "0" || v == "false" || v == "no" || v == "off");
+            }
+            if (settings.count("descriptions")) {
+                std::string v = lower(trim(settings["descriptions"]));
+                cfg.showDescriptions = !(v == "0" || v == "false" || v == "no" || v == "off");
+            }
+            // How long the caption is shown before the description fades in.
+            if (settings.count("descDelay")) {
+                double v = std::atof(trim(settings["descDelay"]).c_str());
+                if (v >= 0.0) cfg.descDelay = (float)v;
+            }
+            // Long descriptions scroll up in a loop unless descScroll = 0.
+            if (settings.count("descScroll")) {
+                std::string v = lower(trim(settings["descScroll"]));
+                cfg.descScroll = !(v == "0" || v == "false" || v == "no" || v == "off");
+            }
+            if (settings.count("descScrollSpeed")) {
+                double v = std::atof(trim(settings["descScrollSpeed"]).c_str());
+                if (v > 0.0) cfg.descScrollSpeed = (float)v;
+            }
+            if (settings.count("descScrollHold")) {
+                double v = std::atof(trim(settings["descScrollHold"]).c_str());
+                if (v >= 0.0) cfg.descScrollHold = (float)v;
+            }
+            // Global mixer level: volume = 0..100 (percent), mute = 1 silences it.
+            if (settings.count("volume")) {
+                cfg.volume = clampi(std::atoi(trim(settings["volume"]).c_str()), 0, 100);
+            }
+            if (settings.count("mute")) {
+                std::string v = lower(trim(settings["mute"]));
+                cfg.volumeMuted = (v == "1" || v == "true" || v == "yes" || v == "on");
+            }
+            // stripLabels = all | selected. Anything else keeps the default.
+            if (settings.count("stripLabels")) {
+                std::string v = lower(trim(settings["stripLabels"]));
+                if (v == "all") cfg.stripLabelsSelectedOnly = false;
+                else if (v == "selected" || v == "current" || v == "one")
+                    cfg.stripLabelsSelectedOnly = true;
+            }
+            // Text scales, written as a factor (1.1) or a percentage (110).
+            // fontScale is the base for all three; the per-role keys adjust it.
+            auto num = [&](const char* key) {
+                auto k = settings.find(key);
+                if (k == settings.end()) return 1.0;
+                double v = std::atof(k->second.c_str());
+                if (v > 3.0) v /= 100.0;  // "110" means 110%
+                return v;
+            };
+            double base = num("fontScale");
+            cfg.titleScale = (float)clampd(base * num("titleScale"), 0.6, 2.0);
+            cfg.chromeScale = (float)clampd(base * num("chromeScale"), 0.6, 2.0);
+            cfg.menuScale = (float)clampd(base * num("menuScale"), 0.6, 2.0);
+            if (settings.count("highlightColor")) {
+                cfg.highlightColor = parseHighlightColor(settings["highlightColor"], cfg.highlightColor);
+            } else if (settings.count("highlight")) {
+                cfg.highlightColor = parseHighlightColor(settings["highlight"], cfg.highlightColor);
+            }
+        }
+        // [controller]: raw button indices for pads SDL does not map. Only the
+        // keys that are present are changed, the rest keep the defaults.
+        auto controllerIt = ini.find("controller");
+        if (controllerIt != ini.end()) {
+            const auto& c = controllerIt->second;
+            auto take = [&](const char* key, int& out) {
+                auto k = c.find(key);
+                if (k != c.end()) out = clampi(std::atoi(k->second.c_str()), -1, 31);
+            };
+            take("a", cfg.controller.a);
+            take("b", cfg.controller.b);
+            take("x", cfg.controller.x);
+            take("y", cfg.controller.y);
+            take("start", cfg.controller.start);
+            take("select", cfg.controller.select);
+            take("l1", cfg.controller.l1);
+            take("r1", cfg.controller.r1);
+            take("l2", cfg.controller.l2);
+            take("r2", cfg.controller.r2);
+            take("up", cfg.controller.up);
+            take("down", cfg.controller.down);
+            take("left", cfg.controller.left);
+            take("right", cfg.controller.right);
+            take("axis_x", cfg.controller.axisX);
+            take("axis_y", cfg.controller.axisY);
+            take("axis_x_invert", cfg.controller.invertX);
+            take("axis_y_invert", cfg.controller.invertY);
+        }
+        // [status]: force the header read-outs (handy on boards without a
+        // battery or Wi-Fi interface, and for testing the widgets).
+        auto statusIt = ini.find("status");
+        if (statusIt != ini.end()) {
+            const auto& s = statusIt->second;
+            auto found = s.find("show");
+            if (found != s.end()) cfg.statusVisible = std::atoi(found->second.c_str()) != 0;
+            found = s.find("battery");
+            if (found != s.end()) cfg.statusBattery = clampi(std::atoi(found->second.c_str()), -1, 100);
+            found = s.find("wifi");
+            if (found != s.end()) cfg.statusWifi = clampi(std::atoi(found->second.c_str()), -1, 1);
+            found = s.find("wifi_interface");
+            if (found != s.end()) cfg.wifiInterface = trim(found->second);
+        }
+        // [launch]: how a game is started. emulatorlauncher is the knulli
+        // configgen front end (the same one ES uses); the daemon it hands the
+        // session to is kept warm and can be reached directly.
+        auto launchIt = ini.find("launch");
+        if (launchIt != ini.end()) {
+            const auto& l = launchIt->second;
+            auto found = l.find("launcher");
+            if (found != l.end()) cfg.launch.launcher = trim(found->second);
+            found = l.find("socket");
+            if (found != l.end()) cfg.launch.socket = trim(found->second);
+            found = l.find("gameinfo");
+            if (found != l.end()) cfg.launch.gameinfo = trim(found->second);
+            found = l.find("daemon");
+            if (found != l.end()) {
+                std::string v = lower(trim(found->second));
+                cfg.launch.useDaemon = !(v == "0" || v == "false" || v == "no" || v == "off");
+            }
+            found = l.find("command");
+            if (found != l.end()) cfg.launch.command = trim(found->second);
+            found = l.find("exec");
+            if (found != l.end()) {
+                std::string v = lower(trim(found->second));
+                cfg.launch.execInPlace = (v == "1" || v == "true" || v == "yes" || v == "on");
             }
         }
     }
@@ -94,7 +440,9 @@ static void parseRomsDir(const std::string& baseDir, AppConfig& cfg) {
     if (!cfg.backgroundDir.empty() && cfg.backgroundDir[0] != '/') {
         cfg.backgroundDir = joinPath(baseDir, cfg.backgroundDir);
     }
-    // Parse theme layout
+}
+
+static void parseTheme(const std::string& baseDir, AppConfig& cfg) {
     std::string themePath = joinPath(baseDir, cfg.themeFile);
     if (fileExists(themePath)) {
         cfg.themeLayout = parseThemeLayout(themePath);
@@ -104,17 +452,47 @@ static void parseRomsDir(const std::string& baseDir, AppConfig& cfg) {
 
 
 struct InputFrame {
-    float dx = 0, dy = 0;  // direction, -1..1 (keyboard), -32767..32767 (gamepad axis)
+    float dx = 0, dy = 0;  // direction, -1..1
     bool select = false;   // "A" / confirm (edge-triggered)
     bool back = false;     // "B" / up-level (edge-triggered)
     bool home = false;     // go to first (edge-triggered)
-    bool end_ = false;     // go to last (reserved word, edge-triggered)
-    bool gridToggle = false; // toggle grid/list view (edge-triggered)
+    bool end_ = false;     // go to last (edge-triggered)
+    bool gridToggle = false; // quick view cycle with X (edge-triggered)
+    bool viewMenu = false;   // open/close the right-hand View panel (Select)
+    bool menu = false;     // open/close the menu (edge-triggered)
+    bool pageLeft = false; // L1 / previous page
+    bool pageRight = false; // R1 / next page
+    bool volUp = false;    // select + d-pad up: mixer level up (edge-triggered)
+    bool volDown = false;  // select + d-pad down: mixer level down
 
-    bool any() const { return dx != 0 || dy != 0 || select || back || home || end_ || gridToggle; }
+    bool any() const {
+        return dx != 0 || dy != 0 || select || back || home || end_ || gridToggle ||
+               viewMenu || menu || pageLeft || pageRight || volUp || volDown;
+    }
 };
 
 static float deadzone(float v, float dz) { return std::fabs(v) < dz ? 0.0f : v; }
+
+// One trigger on first press, then a repeat every repeatDelay while held.
+// Shared by keyboard and gamepad so taps never fire per-frame.
+static bool edgeOrRepeat(bool held, bool& wasPressed, double& holdTime, double dt, double repeatDelay) {
+    if (held && !wasPressed) {
+        wasPressed = true;
+        holdTime = 0;
+        return true;
+    }
+    if (held) {
+        holdTime += dt;
+        if (holdTime > repeatDelay) {
+            holdTime = 0;
+            return true;
+        }
+        return false;
+    }
+    wasPressed = false;
+    holdTime = 0;
+    return false;
+}
 
 // Track which keyboard axes were just pressed (edge-triggered), not held (frame-rate dependent)
 enum class KeyAxis { Up, Down, Left, Right, Count };
@@ -126,9 +504,11 @@ enum class RepeatBtn { Select, Back, Home, End, Count };
 static bool btnHeld[(int)RepeatBtn::Count] = {false, false, false, false};
 static double btnHoldTime[(int)RepeatBtn::Count] = {0, 0, 0, 0};
 
-// Track grid toggle key (G key)
+// Track grid toggle key (G key) and the view panel key (V key)
 static bool gridGPressed = false;
 static double gridGHoldTime = 0;
+static bool viewVPressed = false;
+static double viewVHoldTime = 0;
 
 static InputFrame readKeyboard(double dt) {
     InputFrame in;
@@ -285,28 +665,433 @@ static void processKeydown(SDL_Keycode sym, InputFrame& in, double dt) {
         }
         break;
     }
+    case SDLK_v: {
+        if (!viewVPressed) {
+            in.viewMenu = true;
+            viewVPressed = true;
+            viewVHoldTime = 0;
+        } else {
+            viewVHoldTime += dt;
+            if (viewVHoldTime > 0.18) {
+                in.viewMenu = true;
+                viewVHoldTime = 0;
+            }
+        }
+        break;
+    }
     }
 }
 
-static InputFrame readGamepad(SDL_GameController* pad) {
-    InputFrame in;
-    if (!pad) return in;
-    auto btn = [&](SDL_GameControllerButton b) {
-        return SDL_GameControllerGetButton(pad, b) != 0;
+// ------------------------------------------------------------- controller mapping
+// knulli's emulatorlauncher / configgen already publishes the layout of every
+// pad attached to the device: generic SDL ports get SDL_GAMECONTROLLERCONFIG in
+// their environment and a /tmp/gamecontrollerdb.txt database. Take that mapping
+// before SDL opens the pads so the launcher sees the same buttons the rest of
+// the system does.
+static void applyKnulliControllerConfig() {
+    const char* cfg = getenv("SDL_GAMECONTROLLERCONFIG");
+    if (cfg && *cfg) SDL_SetHint(SDL_HINT_GAMECONTROLLERCONFIG, cfg);
+    const char* file = getenv("SDL_GAMECONTROLLERCONFIG_FILE");
+    if (file && *file) {
+        SDL_SetHint(SDL_HINT_GAMECONTROLLERCONFIG_FILE, file);
+    } else if (fileExists("/tmp/gamecontrollerdb.txt")) {
+        SDL_SetHint(SDL_HINT_GAMECONTROLLERCONFIG_FILE, "/tmp/gamecontrollerdb.txt");
+    }
+}
+
+// Layouts for the pads knulli boards ship, in the same button order the
+// front-end uses for them (ps5000 / GPIO pads on rk3128, the Anbernic onboard
+// pads on the h700 family). Everything else gets the generic layout: the four
+// face buttons in SDL's usual order, select/start as the two middle buttons and
+// the first two axes as the d-pad. config.ini [controller] wins over both.
+static ControllerMap resolveControllerMap(const std::string& name, const ControllerMap& over,
+                                         const std::string& guid = "") {
+    ControllerMap m;
+    if (name.find("ps5000") != std::string::npos) {
+        m.a = 3;  m.b = 8;  m.x = 1;  m.y = 6;
+        m.start = 2; m.select = 9;
+        m.l1 = 4;  m.r1 = 0;
+        m.l2 = 5;  m.r2 = 7;
+        m.up = 10; m.down = 13; m.left = 11; m.right = 12;
+        m.axisX = 0; m.axisY = 1;
+    } else if (name.find("GPIO Controller 2") != std::string::npos) {
+        m.a = 0; m.b = 1; m.x = 2; m.y = 3;
+        m.start = 7; m.select = 6;
+        m.l1 = 4; m.r1 = 5;
+        m.axisX = 0; m.axisY = 1;
+    } else if (name.find("GPIO Controller") != std::string::npos) {
+        m.a = 1; m.b = 0; m.x = 2; m.y = 3;
+        m.start = 7; m.select = 6;
+        m.l1 = 4; m.r1 = 5;
+        m.axisX = 0; m.axisY = 1;
+    } else if (name.find("Anbernic") != std::string::npos ||
+               guid == "19000000010000000100000000010000") {
+        // Anbernic onboard pads (RG35XX / RG40XX family): the d-pad is hat 0 and
+        // the face buttons are not in SDL's order. These are the indices knulli's
+        // es_input.cfg uses for them.
+        m.a = 3;  m.b = 2;  m.x = 4;  m.y = 5;
+        m.select = 10; m.start = 11;
+        m.l1 = 6;  m.r1 = 7;
+        m.l2 = 8;  m.r2 = 9;
+        m.axisX = 0; m.axisY = 1;
+    } else if (name.find("atc260x") != std::string::npos ||
+               name.find("adckeypad") != std::string::npos ||
+               guid == "1900d355617463323630782d61646300") {
+        // NGM / ATM7013 arcade pad: six buttons, no hat. SDL numbers them
+        // C A D B SELECT START; axis 0 is vertical with up positive and axis 1
+        // horizontal with left positive, the opposite of SDL's convention.
+        m.a = 1; m.b = 3; m.x = 0; m.y = 2;
+        m.select = 4; m.start = 5;
+        m.axisX = 1; m.axisY = 0;
+        m.invertX = 1; m.invertY = 1;
+    } else {
+        m.a = 0; m.b = 1; m.x = 2; m.y = 3;
+        m.start = 9; m.select = 8;
+        m.l1 = 4; m.r1 = 5; m.l2 = 6; m.r2 = 7;
+        m.axisX = 0; m.axisY = 1;
+    }
+    auto pick = [&](int v, int& out) { if (v >= 0) out = v; };
+    pick(over.a, m.a);
+    pick(over.b, m.b);
+    pick(over.x, m.x);
+    pick(over.y, m.y);
+    pick(over.start, m.start);
+    pick(over.select, m.select);
+    pick(over.l1, m.l1);
+    pick(over.r1, m.r1);
+    pick(over.l2, m.l2);
+    pick(over.r2, m.r2);
+    pick(over.up, m.up);
+    pick(over.down, m.down);
+    pick(over.left, m.left);
+    pick(over.right, m.right);
+    pick(over.axisX, m.axisX);
+    pick(over.axisY, m.axisY);
+    pick(over.invertX, m.invertX);
+    pick(over.invertY, m.invertY);
+    return m;
+}
+
+struct GamepadState {
+    SDL_GameController* pad = nullptr;
+    SDL_Joystick* js = nullptr;
+    ControllerMap map;
+    std::string name;
+    int index = -1;             // SDL joystick index, what configgen calls player 1
+    std::string guid;           // SDL device GUID, the key of es_input.cfg
+    std::string devicePath;     // /dev/input/eventN of the pad
+    int buttons = 0, hats = 0, axes = 0;
+    bool raw = false;   // SDL has no mapping for this device
+
+    void close() {
+        if (pad) { SDL_GameControllerClose(pad); pad = nullptr; }
+        if (js) { SDL_JoystickClose(js); js = nullptr; }
+        raw = false;
+        map = ControllerMap();
+        index = -1;
+        guid.clear();
+        devicePath.clear();
+        buttons = hats = axes = 0;
+    }
+};
+
+// Everything configgen needs to know about the pad the launcher is holding.
+static PadInfo padInfo(const GamepadState& gp) {
+    PadInfo p;
+    p.index = gp.index;
+    p.guid = gp.guid;
+    p.name = gp.name;
+    p.devicePath = gp.devicePath;
+    p.buttons = gp.buttons;
+    p.hats = gp.hats;
+    p.axes = gp.axes;
+    return p;
+}
+
+static void adoptGamepad(GamepadState& gp, int index, const AppConfig& cfg) {
+    SDL_Joystick* js = SDL_JoystickOpen(index);
+    if (!js) return;
+    gp.js = js;
+    gp.index = index;
+    gp.name = SDL_JoystickName(js) ? SDL_JoystickName(js) : "";
+    char guid[33] = {0};
+    SDL_JoystickGetGUIDString(SDL_JoystickGetGUID(js), guid, sizeof guid);
+    gp.guid = guid;
+    gp.buttons = SDL_JoystickNumButtons(js);
+    gp.hats = SDL_JoystickNumHats(js);
+    gp.axes = SDL_JoystickNumAxes(js);
+    gp.devicePath = findInputDevicePath(gp.name);
+    if (SDL_IsGameController(index)) {
+        gp.pad = SDL_GameControllerOpen(index);   // shares the joystick handle above
+        gp.raw = false;
+    } else {
+        gp.raw = true;
+        gp.map = resolveControllerMap(gp.name, cfg.controller, gp.guid);
+    }
+    std::printf("gamepad: %s (%s) buttons=%d hats=%d axes=%d guid=%s%s\n",
+                gp.name.c_str(), gp.raw ? "raw" : "mapped", gp.buttons, gp.hats, gp.axes,
+                gp.guid.c_str(), gp.devicePath.empty() ? "" : (" at " + gp.devicePath).c_str());
+    if (gp.raw && getenv("LAUNCHER_DEBUG"))
+        std::fprintf(stderr, "  raw layout: a=%d b=%d x=%d y=%d select=%d start=%d "
+                             "l1=%d r1=%d l2=%d r2=%d hat=%d axes %d/%d\n",
+                     gp.map.a, gp.map.b, gp.map.x, gp.map.y, gp.map.select, gp.map.start,
+                     gp.map.l1, gp.map.r1, gp.map.l2, gp.map.r2, gp.hats, gp.map.axisX, gp.map.axisY);
+}
+
+static void adoptFirstGamepad(GamepadState& gp, const AppConfig& cfg) {
+    for (int i = 0; i < SDL_NumJoysticks(); i++) {
+        adoptGamepad(gp, i, cfg);
+        if (gp.js) break;
+    }
+}
+
+// LAUNCHER_DEBUG=1: dump what SDL sees so controller mappings can be checked
+// against the device's actual button/axis layout.
+static void debugInputDevices() {
+    if (!getenv("LAUNCHER_DEBUG")) return;
+    int n = SDL_NumJoysticks();
+    std::fprintf(stderr, "joysticks: %d\n", n);
+    for (int i = 0; i < n; ++i) {
+        SDL_Joystick* js = SDL_JoystickOpen(i);
+        if (!js) {
+            std::fprintf(stderr, "  [%d] %s (could not open)\n", i,
+                         SDL_JoystickNameForIndex(i) ? SDL_JoystickNameForIndex(i) : "?");
+            continue;
+        }
+        std::fprintf(stderr, "  [%d] %s controller=%d axes=%d buttons=%d hats=%d\n", i,
+                     SDL_JoystickName(js), SDL_IsGameController(i),
+                     SDL_JoystickNumAxes(js), SDL_JoystickNumButtons(js), SDL_JoystickNumHats(js));
+        SDL_JoystickClose(js);
+    }
+}
+
+// =================================================================== sound mixer
+//
+// The board has no ALSA and /dev/sound answers every SNDCTL_* ioctl with EINVAL,
+// so the output level cannot be set by the kernel: it is applied by the gain
+// stage in the RetroArch OSS driver (src/RetroArch-1.22.2/audio/drivers/oss.c).
+// The launcher owns the mixer state and mirrors it three ways:
+//   - cfg.volume / cfg.volumeMuted, which the Settings -> Sound card edits
+//   - volume.ini in the app directory, re-read by the driver while a game runs
+//   - NGM_VOLUME / NGM_VOLUME_FILE in the environment, so a session starts at
+//     the right level before the file is even polled
+// That is what makes select + d-pad up/down work during a game: the pad listener
+// started around launchGame() writes volume.ini and the driver notices it within
+// a frame or two.
+
+static std::atomic<int> gVolume{100};
+static std::atomic<bool> gVolumeMuted{false};
+
+static std::string volumePath(const AppConfig& cfg) {
+    return joinPath(cfg.baseDir, "volume.ini");
+}
+
+// .new + rename like resume.ini: exFAT has no atomic replace, and a half-written
+// file would read as "no volume line" and leave the driver at unity.
+static void writeVolumeFile(const AppConfig& cfg) {
+    std::string path = volumePath(cfg);
+    std::string tmp = path + ".new";
+    std::ofstream f(tmp);
+    if (!f) return;
+    f << "# Global output level, written by the launcher: Settings -> Sound, or\n"
+      << "# select + d-pad up/down. The RetroArch OSS driver re-reads it while a\n"
+      << "# game is running.\n";
+    f << "[settings]\n";
+    f << "volume = " << gVolume.load() << "\n";
+    f << "mute = " << (gVolumeMuted.load() ? 1 : 0) << "\n";
+    f.flush();
+    f.close();
+    if (rename(tmp.c_str(), path.c_str()) != 0) remove(tmp.c_str());
+}
+
+static void setVolume(AppConfig& cfg, int volume, bool mute) {
+    volume = clampi(volume, 0, 100);
+    gVolume = volume;
+    gVolumeMuted = mute;
+    cfg.volume = volume;
+    cfg.volumeMuted = mute;
+    writeVolumeFile(cfg);
+    char env[16];
+    std::snprintf(env, sizeof(env), "%d", mute ? 0 : volume);
+    setenv("NGM_VOLUME", env, 1);
+    setenv("NGM_VOLUME_FILE", volumePath(cfg).c_str(), 1);
+    if (getenv("LAUNCHER_DEBUG"))
+        std::fprintf(stderr, "volume: %d%%%s\n", volume, mute ? " muted" : "");
+}
+
+// config.ini seeds the level, volume.ini from an earlier session wins.
+static void initVolume(AppConfig& cfg) {
+    auto ini = parseIni(volumePath(cfg));
+    auto it = ini.find("settings");
+    if (it != ini.end()) {
+        if (it->second.count("volume"))
+            cfg.volume = clampi(std::atoi(trim(it->second.at("volume")).c_str()), 0, 100);
+        if (it->second.count("mute")) {
+            std::string v = lower(trim(it->second.at("mute")));
+            cfg.volumeMuted = (v == "1" || v == "true" || v == "yes" || v == "on");
+        }
+    }
+    setVolume(cfg, cfg.volume, cfg.volumeMuted);
+}
+
+// D-pad and Select as plain held booleans, without the repeat bookkeeping
+// readGamepad adds. Shared by the front-end input handler and the listener that
+// runs while an emulator owns the screen.
+static void padHeld(const GamepadState& gp, bool& up, bool& down, bool& left,
+                    bool& right, bool& select) {
+    const float dz = 0.25f;
+    up = down = left = right = select = false;
+    if (!gp.pad && !gp.js) return;
+    auto mapped = [&](SDL_GameControllerButton b) {
+        return gp.pad && SDL_GameControllerGetButton(gp.pad, b) != 0;
     };
-    if (btn(SDL_CONTROLLER_BUTTON_DPAD_UP)) in.dy -= 1;
-    if (btn(SDL_CONTROLLER_BUTTON_DPAD_DOWN)) in.dy += 1;
-    if (btn(SDL_CONTROLLER_BUTTON_DPAD_LEFT)) in.dx -= 1;
-    if (btn(SDL_CONTROLLER_BUTTON_DPAD_RIGHT)) in.dx += 1;
+    auto raw = [&](int idx) {
+        return gp.js && idx >= 0 && SDL_JoystickGetButton(gp.js, idx) != 0;
+    };
+    if (gp.pad) {
+        float ax = deadzone(SDL_GameControllerGetAxis(gp.pad, SDL_CONTROLLER_AXIS_LEFTX) / 32767.0f, dz);
+        float ay = deadzone(SDL_GameControllerGetAxis(gp.pad, SDL_CONTROLLER_AXIS_LEFTY) / 32767.0f, dz);
+        up    = mapped(SDL_CONTROLLER_BUTTON_DPAD_UP)    || ay < -dz;
+        down  = mapped(SDL_CONTROLLER_BUTTON_DPAD_DOWN)  || ay > dz;
+        left  = mapped(SDL_CONTROLLER_BUTTON_DPAD_LEFT)  || ax < -dz;
+        right = mapped(SDL_CONTROLLER_BUTTON_DPAD_RIGHT) || ax > dz;
+        // SDL's "Back" button is the console's Select.
+        select = mapped(SDL_CONTROLLER_BUTTON_BACK);
+    } else {
+        // Plain joystick: the d-pad may be a hat, four buttons, or the first two
+        // axes (knulli's onboard pads report it as axes).
+        int hat = gp.js ? SDL_JoystickGetHat(gp.js, 0) : 0;
+        float ax = gp.map.axisX >= 0 ? deadzone(SDL_JoystickGetAxis(gp.js, gp.map.axisX) / 32767.0f, dz) : 0.0f;
+        float ay = gp.map.axisY >= 0 ? deadzone(SDL_JoystickGetAxis(gp.js, gp.map.axisY) / 32767.0f, dz) : 0.0f;
+        if (gp.map.invertX > 0) ax = -ax;
+        if (gp.map.invertY > 0) ay = -ay;
+        up    = (hat & SDL_HAT_UP)    || raw(gp.map.up)   || ay < -dz;
+        down  = (hat & SDL_HAT_DOWN)  || raw(gp.map.down) || ay > dz;
+        left  = (hat & SDL_HAT_LEFT)  || raw(gp.map.left) || ax < -dz;
+        right = (hat & SDL_HAT_RIGHT) || raw(gp.map.right) || ax > dz;
+        select = raw(gp.map.select);
+    }
+}
 
-    const float dz = 0.18f;
-    float ax = deadzone(SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTX) / 32767.0f, dz);
-    float ay = deadzone(SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTY) / 32767.0f, dz);
-    if (std::fabs(ax) > std::fabs(in.dx)) in.dx = ax;
-    if (std::fabs(ay) > std::fabs(in.dy)) in.dy = ay;
+// Runs while an emulator owns the display: the launcher's own loop is blocked in
+// launchGame(), so this thread is the only thing that can react to the pad during
+// a game. select + d-pad up/down steps the mixer; the OSS driver picks the new
+// volume.ini up on its next write, so there is nothing else to draw.
+static void padVolumeLoop(const GamepadState& gp, AppConfig& cfg, std::atomic<bool>& stop) {
+    if (!gp.pad && !gp.js) return;
+    while (!stop.load()) {
+        SDL_Event e;
+        while (SDL_PollEvent(&e)) {}   // keep SDL's queue from growing during a long game
+        bool up, down, left, right, select;
+        padHeld(gp, up, down, left, right, select);
+        if (select && (up || down)) {
+            int v = clampi(gVolume.load() + (up ? 5 : -5), 0, 100);
+            setVolume(cfg, v, false);   // raising the level unmutes
+            SDL_Delay(250);             // repeat rate while both keys are held
+        } else {
+            SDL_Delay(30);
+        }
+    }
+}
 
-    in.select = btn(SDL_CONTROLLER_BUTTON_A);
-    in.back = btn(SDL_CONTROLLER_BUTTON_B) || btn(SDL_CONTROLLER_BUTTON_BACK);
+struct RepeatState { bool pressed = false; double hold = 0.0; };
+// LAUNCHER_DEBUG=1 also traces the raw buttons of an unmapped pad, so an
+// unknown controller can be described in config.ini [controller].
+static void traceRawButtons(SDL_Joystick* js) {
+    static bool last[32] = {false};
+    static int lastHat = 0;
+    int n = std::min(SDL_JoystickNumButtons(js), 32);
+    for (int i = 0; i < n; ++i) {
+        bool now = SDL_JoystickGetButton(js, i) != 0;
+        if (now != last[i]) {
+            std::fprintf(stderr, "raw button %d %s\n", i, now ? "down" : "up");
+            last[i] = now;
+        }
+    }
+    int hats = SDL_JoystickNumHats(js);
+    for (int i = 0; i < hats; ++i) {
+        int h = SDL_JoystickGetHat(js, i);
+        if (h != lastHat) {
+            std::fprintf(stderr, "raw hat %d = %d\n", i, h);
+            lastHat = h;
+        }
+    }
+}
+
+// Repeat delay for held buttons (dpad, A, B, ...). The menu gets a huge delay so
+// holding Start toggles it once instead of flickering.
+static constexpr double kRepeatDelay = 0.18;
+static constexpr double kMenuDelay = 1e9;
+
+static InputFrame readGamepad(const GamepadState& gp, double dt) {
+    InputFrame in;
+    if (!gp.pad && !gp.js) return in;
+    static bool debugTrace = getenv("LAUNCHER_DEBUG") != nullptr;
+
+    static RepeatState rUp, rDown, rLeft, rRight, rSelect, rBack, rView, rCycle, rLast,
+                       rMenu, rFirst, rPageL, rPageR, rVolUp, rVolDown;
+
+    auto trigger = [&](bool held, RepeatState& st, double delay) {
+        return edgeOrRepeat(held, st.pressed, st.hold, dt, delay);
+    };
+    auto mapped = [&](SDL_GameControllerButton b) {
+        return gp.pad && SDL_GameControllerGetButton(gp.pad, b) != 0;
+    };
+    auto raw = [&](int idx) {
+        return gp.js && idx >= 0 && SDL_JoystickGetButton(gp.js, idx) != 0;
+    };
+
+    bool up = false, down = false, left = false, right = false, selectHeld = false;
+    padHeld(gp, up, down, left, right, selectHeld);
+
+    if (trigger(up, rUp, kRepeatDelay)) in.dy -= 1;
+    if (trigger(down, rDown, kRepeatDelay)) in.dy += 1;
+    if (trigger(left, rLeft, kRepeatDelay)) in.dx -= 1;
+    if (trigger(right, rRight, kRepeatDelay)) in.dx += 1;
+
+    // select + d-pad up/down is the global volume shortcut. When it fires, Select
+    // must not also toggle the View panel and the d-pad must not move the
+    // selection: the mixer consumes the frame.
+    if (selectHeld && up)   in.volUp   = trigger(up, rVolUp, kRepeatDelay);
+    if (selectHeld && down) in.volDown = trigger(down, rVolDown, kRepeatDelay);
+
+    // Typical layout: A selects, B goes back, Select opens the View panel (the
+    // right-hand menu where the view type and its element counts are chosen), X
+    // quickly cycles through the views, Y jumps to the last item, Start opens the
+    // menu, L1/R1 page, L2/R2 jump to the first / last item. The menu gets a huge
+    // repeat delay so holding Start does not flicker it.
+    if (gp.pad) {
+        in.select     = trigger(mapped(SDL_CONTROLLER_BUTTON_A), rSelect, kRepeatDelay);
+        in.back       = trigger(mapped(SDL_CONTROLLER_BUTTON_B), rBack, kRepeatDelay);
+        // SDL's "Back" button is the console's Select.
+        in.viewMenu   = trigger(selectHeld, rView, kRepeatDelay);
+        in.gridToggle = trigger(mapped(SDL_CONTROLLER_BUTTON_X), rCycle, kRepeatDelay);
+        in.menu       = trigger(mapped(SDL_CONTROLLER_BUTTON_START), rMenu, kMenuDelay);
+        // SDL2 has no L2/R2 buttons: the triggers are axes.
+        bool l2 = SDL_GameControllerGetAxis(gp.pad, SDL_CONTROLLER_AXIS_TRIGGERLEFT) > 8000;
+        bool r2 = SDL_GameControllerGetAxis(gp.pad, SDL_CONTROLLER_AXIS_TRIGGERRIGHT) > 8000;
+        in.home       = trigger(l2, rFirst, kRepeatDelay);
+        in.end_       = trigger(mapped(SDL_CONTROLLER_BUTTON_Y) || r2, rLast, kRepeatDelay);
+        in.pageLeft   = trigger(mapped(SDL_CONTROLLER_BUTTON_LEFTSHOULDER), rPageL, kRepeatDelay);
+        in.pageRight  = trigger(mapped(SDL_CONTROLLER_BUTTON_RIGHTSHOULDER), rPageR, kRepeatDelay);
+    } else {
+        in.select     = trigger(raw(gp.map.a), rSelect, kRepeatDelay);
+        in.back       = trigger(raw(gp.map.b), rBack, kRepeatDelay);
+        in.viewMenu   = trigger(selectHeld, rView, kRepeatDelay);
+        in.gridToggle = trigger(raw(gp.map.x), rCycle, kRepeatDelay);
+        in.end_       = trigger(raw(gp.map.y) || raw(gp.map.r2), rLast, kRepeatDelay);
+        in.menu       = trigger(raw(gp.map.start), rMenu, kMenuDelay);
+        in.home       = trigger(raw(gp.map.l2), rFirst, kRepeatDelay);
+        in.pageLeft   = trigger(raw(gp.map.l1), rPageL, kRepeatDelay);
+        in.pageRight  = trigger(raw(gp.map.r1), rPageR, kRepeatDelay);
+    }
+
+    if (in.volUp || in.volDown) {
+        in.viewMenu = false;
+        in.dy = 0;
+    }
+
+    if (debugTrace && gp.raw) traceRawButtons(gp.js);
     return in;
 }
 
@@ -316,26 +1101,16 @@ static InputFrame combine(const InputFrame& kb, const InputFrame& gp) {
     if (std::fabs(gp.dy) > std::fabs(in.dy)) in.dy = gp.dy;
     in.select = in.select || gp.select;
     in.back = in.back || gp.back;
+    in.home = in.home || gp.home;
+    in.end_ = in.end_ || gp.end_;
+    in.gridToggle = in.gridToggle || gp.gridToggle;
+    in.viewMenu = in.viewMenu || gp.viewMenu;
+    in.menu = in.menu || gp.menu;
+    in.pageLeft = in.pageLeft || gp.pageLeft;
+    in.pageRight = in.pageRight || gp.pageRight;
+    in.volUp = in.volUp || gp.volUp;
+    in.volDown = in.volDown || gp.volDown;
     return in;
-}
-
-struct GamepadState {
-    SDL_GameController* pad = nullptr;
-    void close() {
-        if (pad) {
-            SDL_GameControllerClose(pad);
-            pad = nullptr;
-        }
-    }
-};
-
-static void adoptFirstGamepad(GamepadState& pad) {
-    for (int i = 0; i < SDL_NumJoysticks(); i++) {
-        if (!SDL_IsGameController(i)) continue;
-        pad.pad = SDL_GameControllerOpen(i);
-        if (pad.pad) std::printf("gamepad: %s\n", SDL_GameControllerName(pad.pad));
-        break;
-    }
 }
 
 // =================================================================== UI
@@ -433,8 +1208,72 @@ static void drawCachedShadow(SDL_Renderer* ren, int x, int y, int drawW, int dra
     SDL_RenderCopy(ren, shadowTex, nullptr, &rc);
 }
 
+// Per-tile zoom easing for the systems strip and the horizontal rom view.
+// Each visible tile eases toward its own target (zoomed when selected, 1.0
+// otherwise), so changing selection crossfades the zoom between the outgoing
+// and incoming tile instead of the old instant shrink-and-regrow pop. The map
+// only holds tiles that are not fully settled, so it stays tiny. One exp()
+// per tile per frame is cheap even on GLES2 handheld CPUs.
+static float easeTileZoom(std::unordered_map<int, float>& zooms, int key, float target, float dt) {
+    auto it = zooms.find(key);
+    float cur = (it != zooms.end()) ? it->second : 1.0f;
+    if (cur == target) return cur;
+    cur += (target - cur) * (1.0f - std::exp(-14.0f * dt));
+    if (std::fabs(target - cur) < 0.002f) cur = target;
+    zooms[key] = cur;
+    return cur;
+}
+
+// Clamp artwork once at load time. Handheld GLES2 targets have very little
+// texture memory, and resampling huge source images every frame is expensive
+// on weak GPUs. Downscaling to the largest size any view draws keeps texture
+// uploads small and makes per-frame RenderCopy scaling effectively 1:1.
+static SDL_Surface* clampSurface(SDL_Surface* surf, int maxDim) {
+    if (!surf || maxDim <= 0) return surf;
+    if (surf->w <= maxDim && surf->h <= maxDim) return surf;
+    double scale = std::min((double)maxDim / surf->w, (double)maxDim / surf->h);
+    SDL_Surface* out = SDL_CreateRGBSurfaceWithFormat(0, std::max(1, (int)std::lround(surf->w * scale)),
+                                                     std::max(1, (int)std::lround(surf->h * scale)),
+                                                     32, SDL_PIXELFORMAT_RGBA32);
+    if (!out) return surf;
+    if (SDL_BlitScaled(surf, nullptr, out, nullptr) != 0) {
+        SDL_FreeSurface(out);
+        return surf;
+    }
+    SDL_FreeSurface(surf);
+    return out;
+}
+
 // Helper to get system and rom lists
 #include "lib.h"
+
+// ================================================================= metadata
+
+// gamelist.xml metadata for one system. Parsed the first time the system is
+// opened and kept in a cache, so walking in and out of a system does not re-read
+// a few hundred kilobytes every time.
+static const std::unordered_map<std::string, RomMeta>& gameListFor(const std::string& romsDir,
+                                                                   const std::string& system) {
+    static std::unordered_map<std::string, std::unordered_map<std::string, RomMeta>> cache;
+    auto it = cache.find(system);
+    if (it != cache.end()) return it->second;
+    std::string path = joinPath(joinPath(romsDir, system), "gamelist.xml");
+    auto games = loadGameList(path);
+    if (getenv("LAUNCHER_DEBUG"))
+        std::printf("gamelist %s: %zu entries\n", path.c_str(), games.size());
+    return cache[system] = std::move(games);
+}
+
+// The absolute path of the cover the gamelist points at, "" when there is none.
+// Gamelist image paths are relative to the system directory ("./media/images/x.png").
+static std::string metaImagePath(const std::string& romsDir, const std::string& system,
+                                 const RomMeta& m) {
+    if (m.image.empty()) return "";
+    std::string p = m.image;
+    if (p.compare(0, 2, "./") == 0) p = p.substr(2);
+    if (p.empty() || p[0] == '/') return p;
+    return joinPath(joinPath(romsDir, system), p);
+}
 
 // ================================================================= covers
 
@@ -444,6 +1283,12 @@ static void drawCachedShadow(SDL_Renderer* ren, int x, int y, int drawW, int dra
 struct CoverLoader {
     SDL_Renderer* ren = nullptr;
     std::string romsDir;
+    std::string backgroundsDir;
+    // Console art roots, tried in order (see loadCover below).
+    std::vector<std::string> systemArtDirs;
+    // gamelist metadata of the open system (nullptr when there is none). The
+    // <image> entry is the most reliable pointer to a rom's cover art.
+    const std::unordered_map<std::string, RomMeta>* meta = nullptr;
     mutable std::unordered_map<uint32_t, SDL_Texture*> texCache;
     mutable std::unordered_map<uint32_t, int> texW;
     mutable std::unordered_map<uint32_t, int> texH;
@@ -453,44 +1298,184 @@ struct CoverLoader {
 
     void setRenderer(SDL_Renderer* r) { ren = r; }
 
+    bool getTextureSize(SDL_Texture* tex, int& w, int& h) const {
+        for (auto& kv : texCache) {
+            if (kv.second == tex) {
+                auto itw = texW.find(kv.first);
+                auto ith = texH.find(kv.first);
+                if (itw != texW.end() && ith != texH.end()) {
+                    w = itw->second;
+                    h = ith->second;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // One kind of art a system offers: its name (shown in the View panel) and the
+    // folders it lives in, in the order they should be tried.
+    struct ArtSource {
+        std::string name;
+        std::vector<std::string> dirs;
+    };
+
+    // Art folders a system actually has. Scanned once per system and cached so the
+    // View panel can list only the kinds that exist on the card.
+    static std::vector<ArtSource> scanArtSources(const std::string& romsDir,
+                                                 const SystemConfig& sys) {
+        std::vector<ArtSource> out;
+        const std::string sysDir = joinPath(romsDir, sys.name);
+        const std::string coverDir = sys.coverDir.empty() ? "media" : sys.coverDir;
+
+        // "title" is the flat cover in the cover dir; the other kinds are folders
+        // inside it (media/marquee) or directly under the system (images/).
+        std::vector<std::pair<std::string, std::vector<std::string>>> order;
+        if (!sys.artOrder.empty()) {
+            for (const auto& t : sys.artOrder) order.push_back({t, {}});
+        } else {
+            order = artKinds();
+        }
+
+        for (const auto& entry : order) {
+            std::string name = entry.first;
+            std::vector<std::string> subs;
+            const auto& kind = std::find_if(artKinds().begin(), artKinds().end(),
+                                           [&](const std::pair<std::string, std::vector<std::string>>& k) {
+                                               return k.first == name;
+                                           });
+            if (kind != artKinds().end()) {
+                subs = kind->second;
+            } else {
+                // Not a known kind name: treat it as a literal folder path,
+                // e.g. coverStyle = media/marquee, roms
+                subs = {name};
+                if (name.empty()) subs.clear();
+            }
+
+            ArtSource src;
+            src.name = name;
+            auto addDir = [&](const std::string& d) {
+                if (isDirectory(d) && dirHasImage(d)) src.dirs.push_back(d);
+            };
+            if (subs.empty()) {
+                addDir(joinPath(sysDir, coverDir));
+                addDir(sysDir);
+            } else {
+                for (const auto& sub : subs) {
+                    std::string a = joinPath(sysDir, joinPath(coverDir, sub));
+                    std::string b = joinPath(sysDir, sub);
+                    addDir(a);
+                    if (b != a) addDir(b);
+                }
+            }
+            if (!src.dirs.empty()) out.push_back(src);
+        }
+        return out;
+    }
+
+    static const std::vector<ArtSource>& artSourcesFor(const std::string& romsDir,
+                                                       const SystemConfig& sys) {
+        static std::unordered_map<std::string, std::vector<ArtSource>> cache;
+        auto it = cache.find(sys.name);
+        if (it != cache.end()) return it->second;
+        cache[sys.name] = scanArtSources(romsDir, sys);
+        return cache[sys.name];
+    }
+
     static std::string findCoverPath(const std::string& romsDir, const SystemConfig& sys,
                                       const std::string& romName) {
-        std::string coverDir = joinPath(joinPath(romsDir, sys.name), sys.coverDir);
         std::string romStem = pathStem(romName);
-        std::string paths[] = {
-            joinPath(coverDir, romStem + ".png"),
-            joinPath(coverDir, romStem + ".jpg"),
-            joinPath(coverDir, romStem + ".jpeg")
-        };
-        for (auto& p : paths) {
-            if (fileExists(p)) return p;
-        }
-        // Fallback: try matching by normalized (region-stripped) name
-        std::string normRomStem = stripRegionSuffix(romStem);
-        auto entries = listDir(coverDir);
-        for (auto& e : entries) {
-            if (isHidden(e)) continue;
-            std::string ext = pathExt(e);
-            if (ext != "png" && ext != "jpg" && ext != "jpeg") continue;
-            std::string coverStem = pathStem(e);
-            std::string normCoverStem = stripRegionSuffix(coverStem);
-            if (ciEq(normRomStem, normCoverStem)) {
-                return joinPath(coverDir, e);
+
+        // Selected art kind first, then every other kind the system has.
+        const auto& sources = artSourcesFor(romsDir, sys);
+        std::vector<const ArtSource*> order;
+        if (sys.artIndex >= 0 && sys.artIndex < (int)sources.size())
+            order.push_back(&sources[sys.artIndex]);
+        for (size_t i = 0; i < sources.size(); i++)
+            if ((int)i != sys.artIndex) order.push_back(&sources[i]);
+
+        for (const auto& src : order) {
+            for (const auto& dir : src->dirs) {
+                if (!isDirectory(dir)) continue;
+                // Exact names first: ES stores covers as <rom>-image.png / -thumb.png.
+                static const char* exts[] = {".png", ".jpg", ".jpeg", ".webp"};
+                static const char* suffixes[] = {"", "-image", "-thumb", "-cover"};
+                for (auto e : exts)
+                    for (auto s : suffixes) {
+                        std::string p = joinPath(dir, romStem + s + e);
+                        if (fileExists(p)) return p;
+                    }
+                // Tiered fallback matching (see matchCoverFile in lib.h): normalized
+                // equality, containment, then fuzzy bigram similarity.
+                std::string m = matchCoverFile(dir, romStem);
+                if (!m.empty()) return m;
             }
         }
         return "";
     }
 
     SDL_Texture* loadCover(const SystemConfig& sys, const std::string& romName) const {
-        std::string path = findCoverPath(romsDir, sys, romName);
-        if (path.empty()) return nullptr;
+        // For system-level tiles try the console art folders first:
+        //   <backgroundsDir>/consoles/<system>.png   (bundled with the app)
+        //   <systemArtDir>/<system>/logo.png         (e.g. the EmulationStation
+        //                                            theme logos on knulli)
+        // Nothing found -> the caller draws the system name as the tile art.
+        std::string path;
+        if (romName == sys.name) {
+            const char* exts[] = {".png", ".jpg", ".jpeg", ".webp", ".bmp"};
+            if (!backgroundsDir.empty()) {
+                for (auto e : exts) {
+                    std::string p = joinPath(joinPath(backgroundsDir, "consoles"), sys.name + e);
+                    if (fileExists(p)) { path = p; break; }
+                }
+            }
+            if (path.empty()) {
+                for (const auto& artRoot : systemArtDirs) {
+                    if (artRoot.empty() || !isDirectory(artRoot)) continue;
+                    // ES keeps one directory per system: <root>/<system>/logo.png
+                    std::string artDir = joinPath(artRoot, sys.name);
+                    for (auto e : exts) {
+                        std::string p = joinPath(artDir, std::string("logo") + e);
+                        if (fileExists(p)) { path = p; break; }
+                    }
+                    if (path.empty()) {
+                        for (auto e : exts) {
+                            std::string p = joinPath(artRoot, sys.name + e);
+                            if (fileExists(p)) { path = p; break; }
+                        }
+                    }
+                    if (!path.empty()) break;
+                }
+            }
+        }
+        // The gamelist names the cover explicitly; trust it before guessing from
+        // the file names in the usual art folders.
+        if (path.empty() && meta && romName != sys.name) {
+            auto mit = meta->find(lower(pathStem(romName)));
+            if (mit != meta->end()) path = metaImagePath(romsDir, sys.name, mit->second);
+            if (!path.empty() && !fileExists(path)) path.clear();
+        }
+        if (path.empty()) path = findCoverPath(romsDir, sys, romName);
         uint32_t h = fnv1a(sys.name) * 131u + fnv1a(romName);
         auto it = texCache.find(h);
-        if (it != texCache.end()) return it->second;
+        if (it != texCache.end()) return it->second;  // nullptr results are cached too
+        if (path.empty()) {
+            if (getenv("LAUNCHER_DEBUG")) std::fprintf(stderr, "cover not found for %s\n", romName.c_str());
+            texCache[h] = nullptr;  // remember the miss: no re-scan every frame
+            return nullptr;
+        }
         SDL_Surface* surf = IMG_Load(path.c_str());
-        if (!surf) return nullptr;
+        if (!surf) {
+            if (getenv("LAUNCHER_DEBUG")) std::fprintf(stderr, "IMG_Load failed: %s (%s)\n", path.c_str(), SDL_GetError());
+            texCache[h] = nullptr;  // avoid re-scanning/re-loading a broken cover every frame
+            return nullptr;
+        }
+        surf = clampSurface(surf, 256);  // covers never draw bigger than this (zoomed tiles ~212px)
         SDL_Texture* tex = SDL_CreateTextureFromSurface(ren, surf);
-        // SDL_SetTextureFilterMode(tex, SDL_TEXTUREFILTER_LINEAR);  // Not available in SDL2
+        // Upscale/downscale smoothly; the global render hint is nearest ("0"),
+        // so set linear filtering per texture to avoid jagged icon edges.
+        SDL_SetTextureScaleMode(tex, SDL_ScaleModeLinear);
         int sw = surf->w, sh = surf->h;
         int shW = 0, shH = 0;
         if (SDL_Texture* shadowTex = buildCoverShadow(ren, surf, shW, shH)) {
@@ -552,7 +1537,9 @@ struct BackgroundLoader {
         if (path.empty()) return nullptr;
         SDL_Surface* surf = IMG_Load(path.c_str());
         if (!surf) return nullptr;
+        surf = clampSurface(surf, 1024);  // backgrounds are drawn fullscreen once
         SDL_Texture* tex = SDL_CreateTextureFromSurface(ren, surf);
+        SDL_SetTextureScaleMode(tex, SDL_ScaleModeLinear);
         SDL_FreeSurface(surf);
         if (tex) cache[name] = tex;
         return tex;
@@ -566,6 +1553,19 @@ struct BackgroundLoader {
 
 // =================================================================== ui state
 
+// Where the player left a system's rom list: the title that was selected plus the
+// scroll position that put it on screen. Kept for the session and written to
+// resume.ini under the app directory so a launcher restart comes back to the same
+// place instead of the top of the list.
+struct Selection {
+    int idx = 0;
+    int scrollX = 0;
+    int scrollY = 0;
+    int hSelected = 0;
+    int gridCol = 0;
+    int gridRow = 0;
+    int view = -1;      // 0 = strip, 1 = grid, 2 = list (-1 = never opened)
+};
 struct AppState {
     enum class Mode { Systems, RomList } mode = Mode::Systems;
     std::vector<std::string> systems;      // directory names in romsDir
@@ -581,6 +1581,12 @@ struct AppState {
     int gridCol = 0;          // current column in grid (0..gridCols-1)
     int gridRow = 0;          // current row in grid (0..visibleRows-1)
 
+    // Systems grid view state (systems screen only, toggled with G)
+    bool systemsGrid = false;
+    int sysGridScroll = 0;    // first visible row of the systems grid
+    int sysGridCol = 0;       // selected column within the visible block
+    int sysGridRow = 0;       // selected row within the visible block
+
     // Horizontal cover art view state
     bool horizontalView = false;
     int scrollX = 0;          // first visible slot (logical, updated on input; cyclic lists may leave [0, N) until the animation settles)
@@ -588,13 +1594,43 @@ struct AppState {
     // Smooth animation state for horizontal scrolling
     float scrollAnimX = 0.0f; // on-screen scroll position, eases toward scrollX (visual only)
     bool scrollAnimating = false;
-    // Tile zoom animation state
-    int zoomedIdx = -1;
-    float zoomFactor = 1.0f;
+    // Tile zoom animation state: eased per-tile zoom factors (see easeTileZoom).
+    std::unordered_map<int, float> tileZoom;
+    // Subtitle transition for the horizontal view. The selected description is
+    // kept in a fixed viewport and crossfades when the selected rom changes.
+    float descFade = 1.0f;       // 0..1 transition progress for the new rom
+    float descOutFade = 1.0f;    // 0..1 progress of the previous description fading out
+    float descDelayLeft = 0.0f;  // seconds still to wait before the new text fades in
+    float descScroll = 0.0f;     // px the description window has scrolled up
+    float descOldScroll = 0.0f;  // scroll position of the text that is fading out
+    float descScrollTimer = 0.0f;
+    int descScrollPhase = 0;     // 0 = hold at the top, 1 = scrolling, 2 = hold at the bottom
+    std::string descKey;         // key of the description currently fading in
+    std::string descText;        // current selected description
+    std::string descOldText;     // previous description, fading out
+    // Title transition: with stripLabels = selected the rom name is printed in a
+    // fixed band at the centre of the strip and crossfades the same way, so it does
+    // not slide along with the tiles.
+    float titleFade = 1.0f;      // 0..1 transition progress for the new title
+    std::string titleKey;        // key of the title currently fading in
+    std::string titleText;       // current selected title
+    std::string titleOldText;    // previous title, fading out
+    // A on a rom asks the main loop to start the game: the launcher keeps the
+    // last frame on screen while the emulator runs and comes back to the view
+    // when it finishes.
+    bool playRequested = false;
+    int lastLaunchCode = 0;
+    // Short-lived message after a launch that did not run, so a failure is
+    // visible on the screen and not only on stdout.
+    std::string notice;
+    float noticeTime = 0.0f;
+    int noticeColor = 0xE0705E;   // red for failures, the highlight colour for the mixer
 
     std::string curSystem;                 // selected system name
     std::string baseDir;                   // path to roms dir
     SystemConfig* curSysConfig = nullptr;
+    // gamelist.xml metadata for the open system, keyed by lowercased rom stem.
+    std::unordered_map<std::string, RomMeta> meta;
     CoverLoader covers;
     BackgroundLoader backgrounds;
 
@@ -607,6 +1643,24 @@ struct AppState {
     } marquee;
 
     Menu menu;
+    // Right-hand View panel (Select) and the layout numbers it edits, keyed by
+    // system name; the empty key is the systems screen itself. Missing entries
+    // mean "use the theme defaults".
+    ViewMenu view;
+    std::unordered_map<std::string, ViewSettings> viewCfg;
+    // Where the player left each system's rom list, so re-entering a system opens
+    // on the title they were on (see Selection and resume.ini below).
+    std::unordered_map<std::string, Selection> selBySystem;
+    bool resumeDirty = false;
+    // Where the previous session left off, read from resume.ini at start-up.
+    std::string resumeSystem;
+    bool resumeInRoms = false;
+    int resumeSysIdx = 0;
+    bool resumeSysGrid = false;
+    // Pad input is ignored for a moment after an emulator ends: a button held
+    // when RetroArch quits would otherwise be read as a launcher press.
+    double resumeGrace = 0.0;
+    SystemStatus status;      // Wi-Fi / battery / clock shown in the header
 };
 
 struct GridGeom {
@@ -615,7 +1669,112 @@ struct GridGeom {
     int rows = 2;
 };
 
-static GridGeom gridGeom(const AppConfig& cfg, const SystemConfig* sys) {
+// gamelist metadata for one rom of the open system, nullptr when the gamelist
+// has no entry for it.
+static const RomMeta* romMeta(const AppState& st, const std::string& rom) {
+    auto it = st.meta.find(lower(pathStem(rom)));
+    return it == st.meta.end() ? nullptr : &it->second;
+}
+
+// Label for a rom: the name the gamelist carries wins over alias.txt, which
+// wins over the file stem (with the romset tags stripped off it).
+static std::string romLabel(const AppState& st, const std::string& rom, const AppConfig& cfg) {
+    const RomMeta* m = romMeta(st, rom);
+    if (m && !m->name.empty()) return m->name;
+    std::string stem = pathStem(rom);
+    std::string name = resolveRomName(rom, cfg.baseDir);
+    if (name == stem) name = prettify(stem);
+    return titleCase(cleanTitle(prettify(name)));
+}
+
+// Greedy word wrap of `text` to a pixel width, returning at most `maxLines`
+// lines and marking a cut with "…". Cached per key so the word widths are
+// measured once per selection instead of every frame.
+static const std::vector<std::string>& wrappedText(UI& ui, const std::string& key,
+                                                   const std::string& text, int maxW,
+                                                   int font, int maxLines) {
+    static std::unordered_map<uint32_t, std::vector<std::string>> cache;
+    // The font size in the key already carries the scale, so a wrap computed at
+    // one scale is never reused at another. The text is part of the key too: the
+    // crossfade wraps the previous and the new description under the same rom key.
+    uint32_t k = fnv1a(key + "\1" + text) * 131u + (uint32_t)maxW * 17u +
+                 (uint32_t)font * 7u + (uint32_t)maxLines;
+    auto it = cache.find(k);
+    if (it != cache.end()) return it->second;
+
+    std::vector<std::string> lines;
+    std::string line;
+    size_t p = 0;
+    while (p < text.size()) {
+        size_t q = text.find(' ', p);
+        if (q == std::string::npos) q = text.size();
+        std::string word = text.substr(p, q - p);
+        if (!line.empty() && ui.textW(line + " " + word, font, Face::BODY) > maxW) {
+            lines.push_back(line);
+            line = word;
+        } else {
+            line = line.empty() ? word : line + " " + word;
+        }
+        p = q + 1;
+        if ((int)lines.size() >= maxLines) break;
+    }
+    if (!line.empty()) {
+        if ((int)lines.size() < maxLines) lines.push_back(line);
+        else lines.back() += "\xe2\x80\xa6";   // "…": the rest is cut off
+    }
+    return cache[k] = std::move(lines);
+}
+
+// The metadata block drawn under the cover in the list view: the
+// year/genre/players/rating line, the developer/publisher line, and the
+// description wrapped to the width of the cover column. The description lines
+// are skipped when the UI switch DESCRIPTIONS is off.
+struct MetaBlock {
+    std::vector<std::string> lines;
+    std::vector<Col> cols;
+};
+
+// Wrapping needs the measured width of every word, so the result is cached per
+// (system, rom, column width, font size, description on/off) instead of being
+// recomputed each frame.
+static const MetaBlock& metaBlock(UI& ui, const AppState& st, const std::string& rom,
+                                  int metaW, int metaFont, int maxLines, bool descriptions) {
+    static std::unordered_map<uint32_t, MetaBlock> cache;
+    uint32_t key = ((fnv1a(st.curSystem) * 131u + fnv1a(rom)) * 31u +
+                   (uint32_t)metaW * 17u + (uint32_t)metaFont) * 19u +
+                   (uint32_t)std::max(0, maxLines);
+    if (!descriptions) key = key * 31u + 7u;
+    auto it = cache.find(key);
+    if (it != cache.end()) return it->second;
+
+    MetaBlock b;
+    const RomMeta* m = romMeta(st, rom);
+    auto push = [&](const std::string& s, Col c) {
+        if (!s.empty() && (int)b.lines.size() < maxLines) {
+            b.lines.push_back(s);
+            b.cols.push_back(c);
+        }
+    };
+    if (m && m->hasInfo()) {
+        push(metaSummary(*m), hex(0xE9C467, 210));
+        push(metaCredits(*m), hex(0x93a3b4, 170));
+        int room = maxLines - (int)b.lines.size();
+        if (room > 0 && descriptions) {
+            std::string key = st.curSystem + "|" + rom;
+            for (const auto& d : wrappedText(ui, key, m->desc, metaW, metaFont, room))
+                push(d, hex(0xb9c6d4, 200));
+        }
+    }
+    return cache[key] = std::move(b);
+}
+
+// The numbers the View panel edits, for the screen currently on display. The
+// empty key is the systems screen; every rom list keeps its own entry.
+static ViewSettings& viewSettings(AppState& st) {
+    return st.viewCfg[st.mode == AppState::Mode::Systems ? std::string() : st.curSystem];
+}
+
+static GridGeom gridGeom(const AppConfig& cfg, const SystemConfig* sys, const ViewSettings& v) {
     GridGeom g;
     g.area = cfg.themeLayout.gridArea;
     g.cols = cfg.themeLayout.gridCols;
@@ -628,19 +1787,137 @@ static GridGeom gridGeom(const AppConfig& cfg, const SystemConfig* sys) {
             g.rows = it->second.gridRows;
         }
     }
+    // The View panel wins over the theme once the player has set a number.
+    if (v.cols > 0) g.cols = v.cols;
+    if (v.rows > 0) g.rows = v.rows;
     if (g.cols <= 0) {
-        const int cellW = 120;
-        g.cols = ((int)g.area.w + 20) / (cellW + 10);
+        // Cell size follows the panel: a tile wants to be roughly a quarter of
+        // the screen tall, and the columns that fit follow from the area width.
+        const int gap = 10;
+        const int cellW = std::max(60, (int)std::lround(cfg.logicalH * 0.22f));
+        g.cols = ((int)g.area.w + gap) / (cellW + gap);
         if (g.cols < 1) g.cols = 1;
         if (g.cols > 6) g.cols = 6;
     }
     if (g.rows <= 0) {
-        const int cellH = cfg.logicalH * 22 / 100;
-        g.rows = ((int)g.area.h + 10) / (cellH + 10);
+        const int gap = 10;
+        const int cellH = std::max(40, (int)std::lround(cfg.logicalH * 0.22f));
+        g.rows = ((int)g.area.h + gap) / (cellH + gap);
         if (g.rows < 1) g.rows = 1;
         if (g.rows > 4) g.rows = 4;
     }
     return g;
+}
+
+// Grid geometry for the systems view (falls back to the rom grid area when
+// sysgrid_* is not configured).
+static GridGeom systemsGridGeom(const AppConfig& cfg, const ViewSettings& v) {
+    GridGeom g;
+    g.area = cfg.themeLayout.sysGridArea;
+    g.cols = cfg.themeLayout.sysGridCols;
+    g.rows = cfg.themeLayout.sysGridRows;
+    if (v.cols > 0) g.cols = v.cols;
+    if (v.rows > 0) g.rows = v.rows;
+    if (g.cols <= 0) {
+        // System cards are a little wider than rom covers.
+        const int gap = 12;
+        const int cellW = std::max(80, (int)std::lround(cfg.logicalH * 0.26f));
+        g.cols = ((int)g.area.w + gap) / (cellW + gap);
+        if (g.cols < 2) g.cols = 2;
+        if (g.cols > 6) g.cols = 6;
+    }
+    if (g.rows <= 0) {
+        const int gap = 12;
+        // System cards are slightly shorter than they are wide.
+        const int cellH = std::max(60, (int)std::lround(cfg.logicalH * 0.245f));
+        g.rows = ((int)g.area.h + gap) / (cellH + gap);
+        if (g.rows < 2) g.rows = 2;
+        if (g.rows > 5) g.rows = 5;
+    }
+    return g;
+}
+
+// Tiles that fit in `areaW` when every card keeps its natural width (about 0.42
+// of the logical height, the size that makes a card look square). A wider panel
+// therefore shows more tiles rather than bigger ones.
+static int autoTileCount(int areaW, int gap, int logicalH) {
+    int naturalW = std::max(60, (int)std::lround(logicalH * 0.42f));
+    int n = (int)std::lround((double)(areaW + gap) / (double)(naturalW + gap));
+    return std::clamp(n, 2, 6);
+}
+
+// Tiles in the systems strip and its wrap flag, with the View panel override
+// taking precedence over the theme.
+static int systemsStripTiles(const AppConfig& cfg, AppState& st) {
+    const ViewSettings& v = viewSettings(st);
+    if (v.tiles > 0) return std::clamp(v.tiles, 1, 8);
+    int padX = (int)(cfg.logicalW * 0.02f);
+    int n = cfg.themeLayout.horizontalTiles;
+    if (n <= 0) {
+        const LayoutRect& probe = cfg.themeLayout.horizontalArea;
+        int probeW = probe.w > 0 ? (int)probe.w : cfg.logicalW - padX * 2;
+        n = autoTileCount(probeW, cfg.themeLayout.horizontalGap, cfg.logicalH);
+    }
+    return std::clamp(n, 1, 8);
+}
+
+static bool systemsStripWrap(const AppConfig& cfg, AppState& st) {
+    const ViewSettings& v = viewSettings(st);
+    if (v.wrap >= 0) return v.wrap != 0;
+    return cfg.themeLayout.horizontalWrap;
+}
+
+// Place the horizontal systems strip so `idx` sits in the center slot.
+static void centerSystemsStrip(AppState& st, const AppConfig& cfg, int idx) {
+    int numTiles = systemsStripTiles(cfg, st);
+    bool cyclic = systemsStripWrap(cfg, st);
+    int totalItems = (int)st.systems.size();
+    if (totalItems <= 0) return;
+    int centerSlot = std::min((numTiles - 1) / 2, totalItems - 1);
+    if (cyclic && totalItems > numTiles) {
+        st.scrollX = idx - centerSlot;
+        st.hSelected = centerSlot;
+    } else {
+        int maxScroll = std::max(0, totalItems - numTiles);
+        st.scrollX = std::clamp(idx - centerSlot, 0, maxScroll);
+        st.hSelected = idx - st.scrollX;
+    }
+    st.scrollAnimX = (float)st.scrollX;
+    st.scrollAnimating = false;
+    st.tileZoom.clear();
+}
+
+// Position the systems grid so `idx` is visible, roughly centered vertically.
+static void setSystemsGridPos(AppState& st, const AppConfig& cfg, int idx) {
+    GridGeom g = systemsGridGeom(cfg, viewSettings(st));
+    int totalItems = (int)st.systems.size();
+    if (totalItems <= 0) return;
+    idx = std::clamp(idx, 0, totalItems - 1);
+    int totalRows = (totalItems + g.cols - 1) / g.cols;
+    int visibleRows = std::clamp(g.rows, 1, totalRows);
+    int rowAbs = idx / g.cols;
+    int maxScroll = std::max(0, totalRows - visibleRows);
+    st.sysGridScroll = std::clamp(rowAbs - (visibleRows - 1) / 2, 0, maxScroll);
+    st.sysGridRow = rowAbs - st.sysGridScroll;
+    st.sysGridCol = idx % g.cols;
+    st.idx = idx;
+}
+
+// Folders that hold art rather than games, so a one-folder-per-game set is not
+// mistaken for a rom.
+static bool isArtDir(const std::string& name) {
+    static const char* artDirs[] = {"media", "image", "images", "snap", "snaps", "screenshots",
+                                    "box", "boxes", "boxart", "boxarts", "marquee", "marquees",
+                                    "cart", "carts", "cartridges", "wheel", "logo", "logos",
+                                    "video", "videos", "titles"};
+    std::string n = lower(name);
+    for (auto d : artDirs) if (n == d) return true;
+    return false;
+}
+
+static bool extMatches(const std::string& ext, const std::vector<std::string>& valid) {
+    for (auto& v : valid) if (ciEq(ext, v)) return true;
+    return false;
 }
 
 static std::vector<std::string> getRoms(const std::string& path, const SystemConfig& cfg) {
@@ -650,11 +1927,29 @@ static std::vector<std::string> getRoms(const std::string& path, const SystemCon
         if (isHidden(e)) continue;
         std::string ext = pathExt(e);
         if (isFile(joinPath(path, e))) {
+            if (extMatches(ext, cfg.extensions)) res.push_back(e);
+        }
+    }
+    // Some sets keep one folder per game (PSX dumps with .img/.ccd/.sub, for
+    // instance). When nothing matched at the top level, look one level down and
+    // take the first rom in each game folder, in the order the extensions are
+    // configured so a .img wins over the .cue that points at it.
+    if (res.empty()) {
+        for (auto& e : entries) {
+            if (isHidden(e) || isArtDir(e)) continue;
+            std::string sub = joinPath(path, e);
+            if (!isDirectory(sub)) continue;
             for (auto& validExt : cfg.extensions) {
-                if (ciEq(ext, validExt)) {
-                    res.push_back(e);
-                    break;
+                bool found = false;
+                for (auto& f : listDir(sub)) {
+                    if (isHidden(f) || !isFile(joinPath(sub, f))) continue;
+                    if (ciEq(pathExt(f), validExt)) {
+                        res.push_back(e + "/" + f);
+                        found = true;
+                        break;
+                    }
                 }
+                if (found) break;
             }
         }
     }
@@ -759,20 +2054,28 @@ struct HorizontalLayout {
     LayoutRect area;
     int tiles = 0;
     bool wrap = true;
+    int gap = 25;
 };
 
-static HorizontalLayout horizontalLayout(const AppConfig& cfg, const SystemConfig* sys) {
+static HorizontalLayout horizontalLayout(const AppConfig& cfg, const SystemConfig* sys,
+                                         const ViewSettings& v) {
     HorizontalLayout hl{cfg.themeLayout.horizontalArea, cfg.themeLayout.horizontalTiles,
-                        cfg.themeLayout.horizontalWrap};
+                        cfg.themeLayout.horizontalWrap, cfg.themeLayout.horizontalGap};
     if (sys) {
         auto sysIt = cfg.systemThemeLayouts.find(sys->name);
         if (sysIt != cfg.systemThemeLayouts.end()) {
             hl.area = sysIt->second.horizontalArea;
             hl.tiles = sysIt->second.horizontalTiles;
             hl.wrap = sysIt->second.horizontalWrap;
+            hl.gap = sysIt->second.horizontalGap;
         }
     }
-    if (hl.tiles <= 0) hl.tiles = std::clamp(((int)hl.area.w + 20) / 140, 2, 6);
+    // The View panel wins over the theme once the player has set a number.
+    if (v.tiles > 0) hl.tiles = v.tiles;
+    if (v.wrap >= 0) hl.wrap = v.wrap != 0;
+    if (hl.tiles <= 0) hl.tiles = autoTileCount((int)hl.area.w, hl.gap, cfg.logicalH);
+    hl.tiles = std::clamp(hl.tiles, 1, 8);
+    hl.gap = std::max(0, hl.gap);
     return hl;
 }
 
@@ -782,13 +2085,897 @@ static bool horizontalCyclic(const HorizontalLayout& hl, int totalItems) {
     return hl.wrap && totalItems > hl.tiles;
 }
 
+// ================================================================== status
+// Header read-outs: Wi-Fi, battery and the clock. Everything comes from sysfs,
+// so nothing extra is needed on the device; config.ini's [status] section (or
+// --battery/--wifi on the command line) can force the values, which is how the
+// widgets are tested on boards that have no battery or wireless hardware.
+
+static std::string readTokenFile(const std::string& path) {
+    std::ifstream f(path);
+    if (!f) return "";
+    std::string s;
+    f >> s;  // sysfs entries are a single token
+    return trim(s);
+}
+
+static int readNumberFile(const std::string& path) {
+    std::string s = readTokenFile(path);
+    if (s.empty()) return -1;
+    return std::atoi(s.c_str());
+}
+
+// knulli boards expose the cell under /sys/class/power_supply/<name> with type
+// "Battery". Newer kernels have capacity (already a percentage), older ones
+// only charge_now/charge_full.
+static bool readBattery(int& percent, bool& charging) {
+    for (const auto& name : listDir("/sys/class/power_supply")) {
+        std::string dir = joinPath("/sys/class/power_supply", name);
+        if (lower(readTokenFile(joinPath(dir, "type"))).find("battery") == std::string::npos)
+            continue;
+        int cap = readNumberFile(joinPath(dir, "capacity"));
+        if (cap < 0) {
+            int now = readNumberFile(joinPath(dir, "charge_now"));
+            int full = readNumberFile(joinPath(dir, "charge_full"));
+            if (now >= 0 && full > 0) cap = (int)((double)now * 100.0 / (double)full + 0.5);
+        }
+        if (cap < 0) continue;
+        percent = clampi(cap, 0, 100);
+        charging = lower(readTokenFile(joinPath(dir, "status"))).find("charg") != std::string::npos;
+        return true;
+    }
+    return false;
+}
+
+// A wireless interface is "connected" when it reports operstate up or a carrier.
+// Boards without Wi-Fi have no wlan interface at all, so this stays false.
+static bool readWifi(std::string& iface) {
+    for (const auto& name : listDir("/sys/class/net")) {
+        std::string l = lower(name);
+        if (l.find("wlan") == std::string::npos && l.find("wifi") == std::string::npos)
+            continue;
+        std::string dir = joinPath("/sys/class/net", name);
+        std::string state = lower(readTokenFile(joinPath(dir, "operstate")));
+        int carrier = readNumberFile(joinPath(dir, "carrier"));
+        if (state == "up" || carrier == 1) {
+            iface = name;
+            return true;
+        }
+        if (iface.empty()) iface = name;
+    }
+    return false;
+}
+
+static std::string currentClock() {
+    std::time_t t = std::time(nullptr);
+    std::tm tm{};
+    localtime_r(&t, &tm);
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "%02d:%02d", tm.tm_hour, tm.tm_min);
+    return std::string(buf);
+}
+
+// Once a second is plenty: the sysfs reads are cheap but 60x/s is pointless.
+static void refreshStatus(SystemStatus& s, const AppConfig& cfg) {
+    static Uint64 last = 0;
+    Uint64 now = SDL_GetTicks();
+    if (last != 0 && now - last < 1000) return;
+    last = now;
+    s.clock = currentClock();
+    if (cfg.statusWifi >= 0) {
+        s.wifi = cfg.statusWifi != 0;
+        s.wifiName = cfg.wifiInterface;
+    } else {
+        s.wifi = readWifi(s.wifiName);
+        if (!cfg.wifiInterface.empty()) s.wifiName = cfg.wifiInterface;
+    }
+    if (cfg.statusBattery >= 0) {
+        s.battery = cfg.statusBattery;
+        s.charging = false;
+    } else if (!readBattery(s.battery, s.charging)) {
+        s.battery = -1;
+    }
+    if (getenv("LAUNCHER_DEBUG")) {
+        std::string bat = s.battery < 0 ? "none" : std::to_string(s.battery) + "%";
+        std::string iface = s.wifiName.empty() ? "" : " (" + s.wifiName + ")";
+        std::fprintf(stderr, "status: wifi=%s%s battery=%s%s\n",
+                     s.wifi ? "up" : "down", iface.c_str(), bat.c_str(),
+                     s.charging ? " charging" : "");
+    }
+}
+
+// Colour for the battery widget: green above 60, amber above 20, red below.
+static Col batteryColor(int percent) {
+    if (percent < 0) return hex(0x8b98a6, 130);
+    if (percent >= 60) return hex(0x5fd47f, 230);
+    if (percent >= 20) return hex(0xe9b54c, 230);
+    return hex(0xe0544f, 230);
+}
+
+static void drawThickLine(UI& ui, int x0, int y0, int x1, int y1, Col c, int thickness) {
+    if (thickness <= 1) {
+        ui.line(x0, y0, x1, y1, c);
+        return;
+    }
+
+    ui.line(x0, y0, x1, y1, c);
+
+    double dx = (double)x1 - x0;
+    double dy = (double)y1 - y0;
+    double len = std::sqrt(dx * dx + dy * dy);
+
+    if (len < 1.0) {
+        ui.rect(x0, y0, thickness, thickness, c);
+        return;
+    }
+
+    double nx = -dy / len;
+    double ny = dx / len;
+
+    for (int t = 1; t < thickness; t++) {
+        int ox = (int)std::lround(nx * t);
+        int oy = (int)std::lround(ny * t);
+        ui.line(x0 + ox, y0 + oy, x1 + ox, y1 + oy, c);
+    }
+}
+
+static void drawFilledCircle(UI& ui, int cx, int cy, int r, Col c) {
+    if (r <= 0) return;
+
+    if (r == 1) {
+        ui.rect(cx, cy, 1, 1, c);
+        return;
+    }
+
+    for (int dy = -r; dy <= r; dy++) {
+        double span = std::sqrt((double)r * r - (double)dy * dy);
+        int half = std::max(0, (int)std::floor(span));
+        ui.line(cx - half, cy + dy, cx + half, cy + dy, c);
+    }
+}
+
+// Wi-Fi glyph: a circle plus two arcs. SDL has no arc primitive, so the arcs are
+// short straight segments sampled around the circle.
+static void drawWifiGlyph(UI& ui, int x, int y, int w, int h, Col c) {
+    int cx = x + w / 2;
+    int cy = y + h;                      // bottom of the glyph box
+    int thickness = std::max(2, h / 8);
+    int dotR = std::max(2, h / 9);
+
+    drawFilledCircle(ui, cx, cy - dotR, dotR, c);
+
+    const double outerR = std::max(5.0, (double)h - dotR);
+    const double innerR = std::max(outerR * 0.55, dotR + 2.0);
+
+    auto stroke = [&](int x0, int y0, int x1, int y1) {
+        drawThickLine(ui, x0, y0, x1, y1, c, thickness);
+    };
+
+    // A slightly wider arc angle reads as a Wi-Fi glyph better than a
+    // quarter-circle at small sizes.
+    const double a0 = M_PI / 6.0;
+    const double a1 = 5.0 * M_PI / 6.0;
+    const int steps = 28;
+    const double dotCY = (double)(cy - dotR);
+
+    for (int k = 0; k < 2; k++) {
+        double r = innerR + (outerR - innerR) * k;
+        double prevX = cx + r * std::cos(a0);
+        double prevY = dotCY - r * std::sin(a0);
+
+        for (int i = 1; i <= steps; i++) {
+            double t = (double)i / steps;
+            double a = a0 + (a1 - a0) * t;
+            double nextX = cx + r * std::cos(a);
+            double nextY = dotCY - r * std::sin(a);
+            stroke((int)prevX, (int)prevY, (int)nextX, (int)nextY);
+            prevX = nextX;
+            prevY = nextY;
+        }
+    }
+}
+
+static void drawRoundedOutline(UI& ui, int x, int y, int w, int h, Col c, int r, int thickness) {
+    if (w <= 0 || h <= 0) return;
+
+    r = std::min(r, std::min(w, h) / 2);
+    if (r <= 1 || w <= 3 || h <= 3) {
+        ui.frame(x, y, w, h, c, std::max(1, thickness));
+        return;
+    }
+
+    drawThickLine(ui, x + r, y, x + w - r - 1, y, c, thickness);
+    drawThickLine(ui, x + r, y + h - 1, x + w - r - 1, y + h - 1, c, thickness);
+    drawThickLine(ui, x, y + r, x, y + h - r - 1, c, thickness);
+    drawThickLine(ui, x + w - 1, y + r, x + w - 1, y + h - r - 1, c, thickness);
+
+    drawThickLine(ui, x + r, y, x, y + r, c, thickness);
+    drawThickLine(ui, x + w - r - 1, y, x + w - 1, y + r, c, thickness);
+    drawThickLine(ui, x + r, y + h - 1, x, y + h - r - 1, c, thickness);
+    drawThickLine(ui, x + w - r - 1, y + h - 1, x + w - 1, y + h - r - 1, c, thickness);
+}
+
+static void drawRoundedFill(UI& ui, int x, int y, int w, int h, Col c) {
+    if (w <= 0 || h <= 0) return;
+
+    int r = std::min(2, std::min(w, h) / 2);
+    if (r <= 1) {
+        ui.rect(x, y, w, h, c);
+        return;
+    }
+
+    for (int yy = y; yy < y + h; yy++) {
+        int x0 = x;
+        int x1 = x + w - 1;
+
+        int distTop = yy - y;
+        int distBottom = y + h - 1 - yy;
+
+        if (distTop < r) {
+            int cut = r - distTop;
+            x0 += cut;
+            x1 -= cut;
+        } else if (distBottom < r) {
+            int cut = r - distBottom;
+            x0 += cut;
+            x1 -= cut;
+        }
+
+        if (x0 <= x1) ui.line(x0, yy, x1, yy, c);
+    }
+}
+
+// Battery glyph: thick rounded outline, terminal nub, and a rounded charge bar.
+// The outline is neutral so the coloured level inside is easy to read.
+static void drawBatteryGlyph(UI& ui, int x, int y, int w, int h, int percent, Col fill, Col border) {
+    int corner = std::max(1, std::min(2, h / 6));
+    int strokeW = std::max(2, h / 8);
+
+    drawRoundedOutline(ui, x, y, w, h, border, corner, strokeW);
+
+    int nubW = 2;
+    int nubH = std::max(2, h / 3);
+    ui.rect(x + w, y + (h - nubH) / 2, nubW, nubH, border);
+
+    if (percent < 0) return;
+
+    int inset = std::max(3, strokeW + 1);
+    int maxFillW = std::max(1, w - 2 * inset);
+    int fillW = std::max(1, (int)((double)maxFillW * percent / 100.0 + 0.5));
+    int fillH = std::max(1, h - 2 * inset);
+    drawRoundedFill(ui, x + inset, y + inset, fillW, fillH, fill);
+}
+
+// Name of the layout currently in use. Shown in the header and in the debug
+// trace so the view cycle is easy to follow.
+static std::string currentViewName(const AppState& st) {
+    if (st.mode == AppState::Mode::Systems) return st.systemsGrid ? "grid" : "strip";
+    if (st.gridView) return "grid";
+    if (st.horizontalView) return "horizontal";
+    return "list";
+}
+
+// Center the rom grid around `idx` and refresh the grid state the navigation
+// code uses (columns and visible rows follow the layout).
+static void centerRomGrid(AppState& st, const AppConfig& cfg, int idx) {
+    GridGeom g = gridGeom(cfg, st.curSysConfig, viewSettings(st));
+    int total = (int)st.roms.size();
+    if (total <= 0) return;
+    idx = std::clamp(idx, 0, total - 1);
+    st.gridCols = g.cols;
+    int totalRows = (total + g.cols - 1) / g.cols;
+    st.visibleRows = std::clamp(g.rows, 1, totalRows);
+    int rowAbs = idx / g.cols;
+    int maxScroll = std::max(0, totalRows - st.visibleRows);
+    st.scrollY = std::clamp(rowAbs - (st.visibleRows - 1) / 2, 0, maxScroll);
+    st.gridRow = rowAbs - st.scrollY;
+    st.gridCol = idx % g.cols;
+    st.idx = idx;
+    st.tileZoom.clear();
+}
+
+// Center the rom strip around `idx`, exactly like the systems strip does.
+static void centerRomStrip(AppState& st, const AppConfig& cfg, int idx) {
+    HorizontalLayout hl = horizontalLayout(cfg, st.curSysConfig, viewSettings(st));
+    int total = (int)st.roms.size();
+    if (total <= 0) return;
+    idx = std::clamp(idx, 0, total - 1);
+    int visible = std::min(hl.tiles, total);
+    int slot = std::min((visible - 1) / 2, total - 1);
+    if (horizontalCyclic(hl, total)) {
+        st.scrollX = idx - slot;
+        st.hSelected = slot;
+    } else {
+        int maxScroll = std::max(0, total - hl.tiles);
+        st.scrollX = std::clamp(idx - slot, 0, maxScroll);
+        st.hSelected = idx - st.scrollX;
+    }
+    st.scrollAnimX = (float)st.scrollX;
+    st.scrollAnimating = false;
+    st.tileZoom.clear();
+}
+
+// The rom name in the list view, and the pitch of one row: the real height of
+// that text plus a gap. Counting the rows from the measured height instead of a
+// fixed fraction of the screen is what makes a smaller title scale fit more roms
+// and a bigger one fit fewer.
+static int listTextSize(const AppConfig& cfg) {
+    return fontPx(cfg, 0.035, cfg.titleScale);
+}
+
+static int listRowH(UI& ui, const AppConfig& cfg) {
+    // One measured text height plus the small gap between rom names. Keep the gap
+    // tight enough that the available height is not wasted in whole-row chunks.
+    int gap = clampi((int)(cfg.logicalH * 0.008f), 4, 10);
+    return std::max(10, ui.textH(listTextSize(cfg), Face::BODY) + gap);
+}
+
+// The list can use the space up to the bottom hint bar's rule line. Reserve the
+// height the hint bar needs (including its text scale) and count rows from there,
+// so "auto" really means the maximum number of rows that fit on the screen.
+static int listAvailableHeight(UI& ui, const AppConfig& cfg, const LayoutRect& area) {
+    int hintFont = clampi(fontPx(cfg, 0.024, cfg.chromeScale), 10, 20);
+    int hintTextH = ui.textH(hintFont, Face::BODY);
+    int reserve = hintTextH + clampi((int)(cfg.logicalH * 0.035f), 8, 28);
+
+    int available = cfg.logicalH - reserve - (int)area.y;
+    if (available < 1) available = (int)area.h;
+    return available;
+}
+
+// Number of rom lines that fit in the list area. The View panel can shrink it.
+static int listLines(UI& ui, const AppConfig& cfg, AppState& st) {
+    LayoutRect area = cfg.themeLayout.listArea;
+    if (st.curSysConfig) {
+        auto it = cfg.systemThemeLayouts.find(st.curSysConfig->name);
+        if (it != cfg.systemThemeLayouts.end()) area = it->second.listArea;
+    }
+
+    int areaH = listAvailableHeight(ui, cfg, area);
+    int lineH = ui.textH(listTextSize(cfg), Face::BODY);
+    int rowH = listRowH(ui, cfg);
+    return std::max(1, (areaH - lineH) / rowH + 1);
+}
+
+// Bottom edge of the last actually visible rom name in the list. This is used to
+// limit the cover metadata viewport so the description stops at the same vertical
+// margin as the visible list text, not at the hint-bar rule line.
+static int lastListTextBottom(UI& ui, const AppConfig& cfg, AppState& st) {
+    LayoutRect area = cfg.themeLayout.listArea;
+    if (st.curSysConfig) {
+        auto it = cfg.systemThemeLayouts.find(st.curSysConfig->name);
+        if (it != cfg.systemThemeLayouts.end()) area = it->second.listArea;
+    }
+
+    int textSz = listTextSize(cfg);
+    int lineH = ui.textH(textSz, Face::BODY);
+    int rowH = listRowH(ui, cfg);
+    int visible = listLines(ui, cfg, st);
+
+    int lines = viewSettings(st).lines;
+    if (lines > 0) visible = std::min(visible, lines);
+    if (visible < 1) visible = 1;
+
+    int total = (int)st.roms.size();
+    if (total <= 0) {
+        int areaH = listAvailableHeight(ui, cfg, area);
+        return (int)area.y + areaH - 12;
+    }
+
+    int startIdx = std::max(0, st.idx - visible / 2);
+    int endIdx = std::min(startIdx + visible, total);
+    int screenIdx = std::max(0, endIdx - startIdx - 1);
+    return (int)area.y + screenIdx * rowH + lineH;
+}
+
+// The folder holding the cores. [settings] coresDir is the explicit way; when it
+// is missing, the directory in front of {core}_libretro.so in the launch template
+// is used, which is where the cores already are.
+static std::string inferCoresDir(const AppConfig& cfg) {
+    auto probe = [&](const std::string& cmd) -> std::string {
+        size_t i = cmd.find("{core}_libretro.so");
+        if (i == std::string::npos) return "";
+        size_t slash = cmd.rfind('/', i);
+        return slash == std::string::npos ? "" : cmd.substr(0, slash);
+    };
+    std::string dir = probe(cfg.launch.command);
+    if (dir.empty())
+        for (const auto& kv : cfg.systems) {
+            dir = probe(kv.second.command);
+            if (!dir.empty()) break;
+        }
+    return dir;
+}
+
+// The cores a system can run, as they are really installed. config.ini lists
+// them with `cores = fbalpha2012_neogeo | FB ALPHA, fbneo_neogeo | FB NEO`; when
+// [settings] coresDir is given, entries whose <name>_libretro.so is missing are
+// dropped so the View panel never offers a core the card does not have. The
+// core currently in use is always kept in the list, even if the config does not
+// mention it, so the panel can show what the system is running.
+static const std::vector<CoreChoice>& coreChoicesFor(const AppConfig& cfg, const SystemConfig& sys) {
+    static std::unordered_map<std::string, std::vector<CoreChoice>> cache;
+    auto it = cache.find(sys.name);
+    if (it != cache.end()) return it->second;
+
+    std::string dir = cfg.coresDir.empty() ? inferCoresDir(cfg) : cfg.coresDir;
+    std::vector<CoreChoice> out;
+
+    // `coreMatch = neogeo` discovers installed cores instead of naming them one
+    // by one: a core is offered when one of its name's underscore-separated
+    // words starts with one of the tokens (so "fbneo_neogeo" matches "neogeo"
+    // but "fbalpha2012_cps2" does not).
+    if (!sys.coreMatch.empty() && !dir.empty()) {
+        std::vector<std::string> names = listDir(dir);
+        std::sort(names.begin(), names.end());
+        for (const std::string& n : names) {
+            if (!endsWith(n, "_libretro.so")) continue;
+            std::string stem = lower(n.substr(0, n.size() - 12));
+            bool hit = false;
+            size_t pos = 0;
+            while (pos < stem.size() && !hit) {
+                size_t next = stem.find('_', pos);
+                std::string word = (next == std::string::npos) ? stem.substr(pos) : stem.substr(pos, next - pos);
+                for (const std::string& tok : sys.coreMatch) {
+                    if (startsWith(word, lower(tok))) { hit = true; break; }
+                }
+                pos = (next == std::string::npos) ? stem.size() : next + 1;
+            }
+            if (hit) {
+                CoreChoice c;
+                c.core = stem;
+                c.label = coreDisplayName(stem);
+                out.push_back(c);
+            }
+        }
+        // The system's own core leads the list.
+        for (size_t i = 0; i < out.size(); i++)
+            if (out[i].core == sys.core) { std::swap(out[0], out[i]); break; }
+    } else {
+        for (const auto& c : sys.cores) {
+            if (!dir.empty() && !fileExists(joinPath(dir, c.core + "_libretro.so")))
+                continue;
+            out.push_back(c);
+        }
+    }
+    bool current = false;
+    for (const auto& c : out) if (c.core == sys.core) { current = true; break; }
+    if (!current && !sys.core.empty()) {
+        CoreChoice c;
+        c.core = sys.core;
+        c.label = coreDisplayName(sys.core);
+        out.push_back(c);
+    }
+    return cache[sys.name] = std::move(out);
+}
+
+// A core picked in the View panel is remembered in a small side file so the
+// choice survives a reboot without rewriting config.ini.
+static void loadCoreOverrides(const AppConfig& cfg, SystemMap& systems) {
+    auto ini = parseIni(joinPath(cfg.baseDir, "core-overrides.ini"));
+    for (auto& kv : systems) {
+        auto it = ini.find(kv.first);
+        if (it == ini.end()) continue;
+        auto cIt = it->second.find("core");
+        if (cIt == it->second.end()) continue;
+        for (const auto& c : kv.second.cores) {
+            if (c.core == cIt->second) { kv.second.core = cIt->second; break; }
+        }
+    }
+}
+
+static void saveCoreOverride(const AppConfig& cfg, const std::string& system, const std::string& core) {
+    std::string path = joinPath(cfg.baseDir, "core-overrides.ini");
+    auto ini = parseIni(path);           // keep the other systems' choices
+    ini[system]["core"] = core;
+    std::string tmp = path + ".new";
+    std::ofstream f(tmp);
+    if (!f) return;
+    for (const auto& kv : ini) {
+        f << "[" << kv.first << "]\n";
+        for (const auto& p : kv.second) f << p.first << " = " << p.second << "\n";
+    }
+    f.flush();
+    f.close();
+    // exFAT does not like rewriting a file in place: write beside it, then rename.
+    if (rename(tmp.c_str(), path.c_str()) != 0) remove(tmp.c_str());
+}
+
+// ---------------------------------------------------------- rom-list position memory
+//
+// The player's place in the system in front of them is recorded every time the
+// selection or the scroll moves. It is written to resume.ini under the app
+// directory (throttled, see the main loop) so it survives a launcher restart.
+
+static void rememberSelection(AppState& st) {
+    if (st.mode == AppState::Mode::Systems) {
+        if (st.resumeSysIdx == st.idx && st.resumeSysGrid == st.systemsGrid) return;
+        st.resumeSysIdx = st.idx;
+        st.resumeSysGrid = st.systemsGrid;
+        st.resumeDirty = true;
+        if (getenv("LAUNCHER_DEBUG"))
+            std::fprintf(stderr, "sel: systems idx=%d grid=%d\n", st.idx, st.systemsGrid ? 1 : 0);
+        return;
+    }
+    if (st.curSystem.empty() || st.roms.empty()) return;
+    Selection& s = st.selBySystem[st.curSystem];
+    int view = st.gridView ? 1 : (st.horizontalView ? 0 : 2);
+    if (s.idx == st.idx && s.scrollX == st.scrollX && s.scrollY == st.scrollY &&
+        s.hSelected == st.hSelected && s.gridCol == st.gridCol &&
+        s.gridRow == st.gridRow && s.view == view)
+        return;
+    s.idx = st.idx;
+    s.scrollX = st.scrollX;
+    s.scrollY = st.scrollY;
+    s.hSelected = st.hSelected;
+    s.gridCol = st.gridCol;
+    s.gridRow = st.gridRow;
+    s.view = view;
+    st.resumeDirty = true;
+    if (getenv("LAUNCHER_DEBUG"))
+        std::fprintf(stderr, "sel: %s idx=%d scrollX=%d hSelected=%d view=%d\n",
+                     st.curSystem.c_str(), st.idx, st.scrollX, st.hSelected, view);
+}
+
+static std::string resumePath(const AppConfig& cfg) {
+    return joinPath(cfg.baseDir, "resume.ini");
+}
+
+static void saveResume(const AppConfig& cfg, const AppState& st) {
+    std::string path = resumePath(cfg);
+    std::string tmp = path + ".new";
+    std::ofstream f(tmp);
+    if (!f) return;
+    f << "# Where the front end left off. Written by the launcher; [resume] is the\n"
+      << "# screen it opens on next time, [sel.<system>] the title it was on.\n";
+    f << "[resume]\n";
+    f << "mode = " << (st.mode == AppState::Mode::RomList ? "romlist" : "systems") << "\n";
+    f << "system = " << (st.mode == AppState::Mode::RomList ? st.curSystem : "") << "\n";
+    f << "sysIdx = " << st.resumeSysIdx << "\n";
+    f << "sysGrid = " << (st.resumeSysGrid ? 1 : 0) << "\n";
+    for (const auto& kv : st.selBySystem) {
+        f << "[sel." << kv.first << "]\n";
+        f << "idx = " << kv.second.idx << "\n";
+        f << "scrollX = " << kv.second.scrollX << "\n";
+        f << "scrollY = " << kv.second.scrollY << "\n";
+        f << "hSelected = " << kv.second.hSelected << "\n";
+        f << "gridCol = " << kv.second.gridCol << "\n";
+        f << "gridRow = " << kv.second.gridRow << "\n";
+        f << "view = " << kv.second.view << "\n";
+    }
+    f.flush();
+    f.close();
+    if (rename(tmp.c_str(), path.c_str()) != 0) remove(tmp.c_str());
+}
+
+static int intField(const std::unordered_map<std::string, std::string>& sec,
+                    const std::string& key, int fallback) {
+    auto it = sec.find(key);
+    if (it == sec.end()) return fallback;
+    return std::atoi(it->second.c_str());
+}
+
+static void loadResume(const AppConfig& cfg, AppState& st) {
+    auto ini = parseIni(resumePath(cfg));
+    for (auto& kv : ini) {
+        if (kv.first.compare(0, 4, "sel.") != 0) continue;
+        std::string sys = kv.first.substr(4);
+        Selection& s = st.selBySystem[sys];
+        s.idx = intField(kv.second, "idx", 0);
+        s.scrollX = intField(kv.second, "scrollX", 0);
+        s.scrollY = intField(kv.second, "scrollY", 0);
+        s.hSelected = intField(kv.second, "hSelected", 0);
+        s.gridCol = intField(kv.second, "gridCol", 0);
+        s.gridRow = intField(kv.second, "gridRow", 0);
+        s.view = intField(kv.second, "view", -1);
+    }
+    auto r = ini.find("resume");
+    if (r != ini.end()) {
+        st.resumeSysIdx = std::max(0, intField(r->second, "sysIdx", 0));
+        st.resumeSysGrid = intField(r->second, "sysGrid", 0) != 0;
+        std::string mode = r->second.count("mode") ? r->second.at("mode") : "systems";
+        std::string sys = r->second.count("system") ? r->second.at("system") : "";
+        st.resumeInRoms = (mode == "romlist" && !sys.empty());
+        st.resumeSystem = sys;
+    }
+}
+
+// Put the rom list back on a given title, with the view centered on it. Used when
+// a system is re-entered and when an emulator finishes.
+static void gotoRomIndex(AppState& st, const AppConfig& cfg, int idx) {
+    int total = (int)st.roms.size();
+    if (total <= 0) { st.idx = 0; return; }
+    idx = std::clamp(idx, 0, total - 1);
+    if (st.horizontalView) {
+        centerRomStrip(st, cfg, idx);
+        // centerRomStrip only places the strip; the selection index itself has to
+        // follow, or the highlight lands on the wrong tile.
+        st.idx = idx;
+        HorizontalLayout hl = horizontalLayout(cfg, st.curSysConfig, viewSettings(st));
+        int visible = std::min(hl.tiles, total);
+        for (int j = st.scrollX - 1; j <= st.scrollX + visible; ++j)
+            st.covers.loadCover(*st.curSysConfig, st.roms[wrapIndex(j, total)]);
+    } else if (st.gridView) {
+        centerRomGrid(st, cfg, idx);
+    } else {
+        GridGeom g = gridGeom(cfg, st.curSysConfig, viewSettings(st));
+        int totalRows = (total + g.cols - 1) / g.cols;
+        st.gridCols = g.cols;
+        st.visibleRows = totalRows > 0 ? std::clamp(g.rows, 1, totalRows) : 1;
+        st.scrollY = 0;
+        st.gridCol = 0;
+        st.gridRow = 0;
+        st.idx = idx;
+    }
+    st.marquee.offset = 0;
+    st.marquee.timer = 0;
+    st.marquee.state = AppState::Marquee::State::Waiting;
+    st.marquee.lastIdx = -1;
+}
+
+// Snapshot of the layout the screen in front of the player is actually using, so
+// the View panel always shows concrete numbers even when the theme leaves them
+// "auto".
+static ViewSettings effectiveViewSettings(const AppConfig& cfg, AppState& st, UI& ui) {
+    ViewSettings v = viewSettings(st);
+    if (st.mode == AppState::Mode::Systems) {
+        v.mode = st.systemsGrid ? 1 : 0;
+        v.tiles = systemsStripTiles(cfg, st);
+        GridGeom g = systemsGridGeom(cfg, v);
+        v.cols = g.cols;
+        v.rows = g.rows;
+        v.wrap = systemsStripWrap(cfg, st) ? 1 : 0;
+    } else {
+        v.mode = st.horizontalView ? 0 : (st.gridView ? 1 : 2);
+        HorizontalLayout hl = horizontalLayout(cfg, st.curSysConfig, v);
+        GridGeom g = gridGeom(cfg, st.curSysConfig, v);
+        v.tiles = hl.tiles;
+        v.cols = g.cols;
+
+        // Compute the real maximum even when the current view is not the list, so
+        // cycling to the list starts with the number of rows that actually fit.
+        int fit = listLines(ui, cfg, st);
+        v.maxLines = fit;
+        v.lines = v.lines > 0 ? std::min(v.lines, fit) : fit;
+
+        if (v.mode != 2) {
+            v.rows = g.rows;
+        }
+        v.wrap = hl.wrap ? 1 : 0;
+
+        // Art kinds this system has covers for, in the order the cover finder
+        // tries them. The panel only offers a choice when there is more than one.
+        if (st.curSysConfig) {
+            const auto& sources = CoverLoader::artSourcesFor(cfg.romsDir, *st.curSysConfig);
+            for (const auto& s : sources) v.artNames.push_back(s.name);
+            v.art = st.curSysConfig->artIndex;
+
+            // Cores installed for this system, in the order config.ini lists them.
+            for (const auto& c : coreChoicesFor(cfg, *st.curSysConfig)) {
+                v.coreNames.push_back(c.core);
+                v.coreLabels.push_back(c.label);
+            }
+            v.core = 0;
+            for (int i = 0; i < (int)v.coreNames.size(); i++)
+                if (v.coreNames[i] == st.curSysConfig->core) { v.core = i; break; }
+        }
+    }
+    return v;
+}
+
+// Apply a View panel change: store the overrides, switch the view type, and put
+// the selection back in the middle of the new layout.
+static void applyViewSettings(AppConfig& cfg, AppState& st, const ViewSettings& v) {
+    ViewSettings vs = v;
+    vs.set = true;              // an explicit choice, unlike a layout measurement
+    viewSettings(st) = vs;
+    if (st.mode == AppState::Mode::Systems) {
+        st.systemsGrid = (v.mode == 1);
+        if (st.systemsGrid) setSystemsGridPos(st, cfg, st.idx);
+        else centerSystemsStrip(st, cfg, st.idx);
+    } else {
+        st.horizontalView = (v.mode == 0);
+        st.gridView = (v.mode == 1);
+        if (st.curSysConfig) {
+            st.curSysConfig->horizontalView = st.horizontalView;
+            st.curSysConfig->gridView = st.gridView;
+            if (st.curSysConfig->artIndex != v.art) {
+                // Different art kind: the cached cover textures no longer match.
+                st.curSysConfig->artIndex = v.art;
+                st.covers.dispose();
+            }
+            if (v.coreNames.size() > 1 && v.core >= 0 && v.core < (int)v.coreNames.size()) {
+                const std::string& sel = v.coreNames[v.core];
+                if (st.curSysConfig->core != sel) {
+                    // The launch command substitutes {core}, so the pick takes
+                    // effect on the next rom started from this system.
+                    st.curSysConfig->core = sel;
+                    saveCoreOverride(cfg, st.curSysConfig->name, sel);
+                    if (getenv("LAUNCHER_DEBUG"))
+                        std::fprintf(stderr, "view: %s core = %s\n",
+                                     st.curSysConfig->name.c_str(), sel.c_str());
+                }
+            }
+        }
+        if (st.horizontalView) centerRomStrip(st, cfg, st.idx);
+        else if (st.gridView) centerRomGrid(st, cfg, st.idx);
+        else {
+            st.scrollX = 0;
+            st.scrollY = 0;
+            st.gridRow = 0;
+            st.gridCol = 0;
+            st.hSelected = 0;
+            st.scrollAnimX = 0.0f;
+            st.scrollAnimating = false;
+            st.tileZoom.clear();
+        }
+    }
+    if (getenv("LAUNCHER_DEBUG")) {
+        std::fprintf(stderr, "view: %s  tiles=%d cols=%d rows=%d lines=%d wrap=%d\n",
+                     currentViewName(st).c_str(), v.tiles, v.cols, v.rows, v.lines, v.wrap);
+    }
+}
+
+// The name a system is shown with. config.ini gives every system its own
+// `name = Neo Geo Pocket Color` in its [roms.<system>] section; the table below is
+// only the fallback for a system the profile does not name (the knulli ids that
+// read better than their folder name: "neogeo" -> "Neo Geo", "gameboy" -> "Game
+// Boy"), and anything else falls back to the prettified folder name.
+static std::string systemDisplayName(const AppConfig& cfg, const std::string& name) {
+    auto sysIt = cfg.systems.find(name);
+    if (sysIt != cfg.systems.end() && !sysIt->second.displayName.empty())
+        return sysIt->second.displayName;
+    static const std::unordered_map<std::string, std::string> friendly = {
+        {"nes", "NES"}, {"snes", "SNES"}, {"n64", "Nintendo 64"},
+        {"gameboy", "Game Boy"}, {"gb", "Game Boy"}, {"gbc", "Game Boy Color"},
+        {"gba", "Game Boy Advance"}, {"virtualboy", "Virtual Boy"},
+        {"genesis", "Genesis"}, {"megadrive", "Mega Drive"}, {"segacd", "Sega CD"},
+        {"mastersystem", "Master System"}, {"gamegear", "Game Gear"},
+        {"neogeo", "Neo Geo"}, {"psx", "PlayStation"}, {"ps2", "PS2"},
+        {"psp", "PSP"}, {"saturn", "Saturn"}, {"dreamcast", "Dreamcast"},
+        {"pcengine", "PC Engine"}, {"pcenginecd", "PC Engine CD"},
+        {"supergrafx", "Super Grafx"}, {"cps1", "CPS1"}, {"cps2", "CPS2"},
+        {"cps3", "CPS3"}, {"mame", "MAME"}, {"fbneo", "FB Neo"},
+        {"atari2600", "Atari 2600"}, {"atari5200", "Atari 5200"},
+        {"atari7800", "Atari 7800"}, {"atarist", "Atari ST"}, {"lynx", "Atari Lynx"},
+        {"intellivision", "Intellivision"}, {"colecovision", "ColecoVision"},
+        {"amiga500", "Amiga 500"}, {"amiga1200", "Amiga 1200"}, {"c64", "Commodore 64"},
+        {"zxspectrum", "ZX Spectrum"}, {"msx1", "MSX1"}, {"msx2", "MSX2"},
+        {"msxturbor", "MSX Turbo-R"}, {"sg1000", "SG-1000"}, {"3do", "3DO"},
+        {"gamecube", "GameCube"}, {"wii", "Wii"}, {"atomiswave", "Atomiswave"},
+        {"naomi", "Naomi"}, {"gameandwatch", "Game & Watch"}, {"macintosh", "Macintosh"},
+        {"dos", "DOS"}, {"ports", "Ports"}, {"tools", "Tools"}, {"uzebox", "Uzebox"},
+        {"tic80", "TIC-80"}, {"lowresnx", "Low Res NX"}, {"prboom", "PrBoom"},
+        {"mrboom", "Mr. Boom"}, {"gzdoom", "GZDoom"}, {"openbor", "OpenBOR"},
+        {"cavestory", "Cave Story"}, {"xrick", "XRick"}, {"moonlight", "Moonlight"},
+    };
+    auto it = friendly.find(lower(name));
+    if (it != friendly.end()) return it->second;
+    return titleCase(prettify(name));
+}
+
+// Name shown on a systems tile. config.ini may give a system a short label
+// ("GBA", "CPS1") when the friendly name is too long for the cell.
+static std::string systemTileLabel(const AppConfig& cfg, const std::string& name) {
+    auto it = cfg.systems.find(name);
+    if (it != cfg.systems.end() && !it->second.label.empty()) return it->second.label;
+    return systemDisplayName(cfg, name);
+}
+
+// Everything configgen needs for the rom under the cursor: the system folder
+// name it knows, the absolute rom path, the gamelist label and the cover the
+// in-game HUD can show.
+static GameInfo buildGameInfo(const AppConfig& cfg, const AppState& st) {
+    GameInfo gi;
+    const std::string rom = st.roms[st.idx];
+    gi.system = st.curSystem;
+    gi.systemName = systemDisplayName(cfg, st.curSystem);
+    std::string sysDir = joinPath(cfg.romsDir, st.curSystem);
+    gi.rom = joinPath(sysDir, rom);
+    gi.name = romLabel(st, rom, cfg);
+
+    const RomMeta* m = romMeta(st, rom);
+    if (m && !m->image.empty()) {
+        std::string img = m->image;
+        if (startsWith(img, "./")) img = img.substr(2);
+        gi.thumbnail = (img[0] == '/') ? img : joinPath(sysDir, img);
+    }
+    if (gi.thumbnail.empty() && st.curSysConfig && !st.curSysConfig->coverDir.empty())
+        gi.thumbnail = matchCoverFile(joinPath(sysDir, st.curSysConfig->coverDir), pathStem(rom));
+    if (!gi.thumbnail.empty() && !fileExists(gi.thumbnail)) gi.thumbnail.clear();
+
+    // config.ini may pin an emulator or a core for this system; without them
+    // configgen uses its own defaults. A `command` here launches straight from
+    // the shell instead of going through configgen.
+    if (st.curSysConfig) {
+        gi.emulator = st.curSysConfig->emulator;
+        gi.core = st.curSysConfig->core;
+        gi.command = st.curSysConfig->command;
+    }
+    return gi;
+}
+
+// The frame that stays on screen while the emulator runs: the view is still
+// there, dimmed, with the game's name in the middle. launchGame() blocks until
+// the emulator exits, so this is the last thing the launcher draws until the
+// view comes back.
+static void drawLaunchPanel(UI& ui, const AppConfig& cfg, const GameInfo& g) {
+    const int W = cfg.logicalW, H = cfg.logicalH;
+    // Almost black: the view is still there behind it, but the game name is the
+    // only thing the player can read while the emulator boots.
+    ui.dim(0, 0, W, H, 240);
+    int big = clampi(fontPx(cfg, 0.055, cfg.titleScale), 12, 40);
+    int small = clampi(fontPx(cfg, 0.026, cfg.chromeScale), 9, 18);
+    std::string name = g.name.empty() ? prettify(pathStem(g.rom)) : g.name;
+    ui.text(W / 2, H / 2 - small - 8, name, big, hex(0xE9C467), Face::DISPLAY, Align::CENTER);
+    // The core is named too: a system can have more than one, and the player
+    // just picked one in the View panel.
+    std::string sub = g.systemName;
+    if (!g.core.empty()) {
+        std::string label = coreDisplayName(g.core);
+        auto it = cfg.systems.find(g.system);
+        if (it != cfg.systems.end())
+            for (const auto& c : coreChoicesFor(cfg, it->second))
+                if (c.core == g.core) { label = c.label; break; }
+        sub += "  ·  " + label;
+    }
+    ui.text(W / 2, H / 2 + 6, sub, small, hex(0x93a3b4, 210), Face::BODY, Align::CENTER);
+    ui.text(W / 2, H - (int)(cfg.logicalH * 0.05f), "STARTING",
+           clampi(fontPx(cfg, 0.02, cfg.chromeScale), 8, 14), hex(0x93a3b4, 150), Face::BODY, Align::CENTER);
+}
+
+// Controller hint bar along the bottom of every view, in the same style as the
+// menu footer: the key in the accent colour, then what it does.
+static void drawKeyHints(UI& ui, const AppConfig& cfg, const AppState& st, int W, int H) {
+    // The menu and the view panel each carry their own footer hint.
+    if (!cfg.showHints || st.menu.isVisible() || st.view.isVisible()) return;
+    struct Hint { const char* key; const char* action; };
+    static const Hint sysHints[] = {
+        {"DPAD", "NAVIGATE"}, {"A", "ENTER"}, {"SELECT", "VIEW"}, {"START", "MENU"},
+        {"L1/R1", "PAGE"}, {"L2/R2", "FIRST/LAST"}};
+    static const Hint romHints[] = {
+        {"DPAD", "NAVIGATE"}, {"A", "PLAY"}, {"B", "BACK"}, {"SELECT", "VIEW"},
+        {"START", "MENU"}, {"L1/R1", "PAGE"}, {"L2/R2", "FIRST/LAST"}};
+    const Hint* hints = st.mode == AppState::Mode::Systems ? sysHints : romHints;
+    size_t n = st.mode == AppState::Mode::Systems ? sizeof(sysHints) / sizeof(sysHints[0])
+                                                 : sizeof(romHints) / sizeof(romHints[0]);
+    int font = clampi(fontPx(cfg, 0.024, cfg.chromeScale), 10, 20);
+    int padX = (int)(cfg.logicalW * 0.02f);
+    // Shrinking the bar until every hint fits means raising the text scale does
+    // not silently drop the last keys.
+    auto barFits = [&](int f) {
+        int total = 0;
+        for (size_t i = 0; i < n; i++)
+            total += ui.textW(hints[i].key, f, Face::BODY) + ui.textW(hints[i].action, f, Face::BODY) + 20;
+        return total - 20 <= W - 2 * padX;
+    };
+    while (font > 9 && !barFits(font)) --font;
+    int textH = ui.textH(font, Face::BODY);
+    int y = H - textH - clampi((int)(cfg.logicalH * 0.018f), 6, 14);
+    int ruleY = y - clampi((int)(cfg.logicalH * 0.02f), 6, 12);
+    ui.line(padX, ruleY, W - padX, ruleY, hex(0x9fb0c0, 60));
+    const Col keyCol = hex(cfg.highlightColor, 210);
+    const Col actCol = hex(0x9fb0c0, 160);
+    int x = padX;
+    for (size_t i = 0; i < n; i++) {
+        int kw = ui.textW(hints[i].key, font, Face::BODY);
+        int aw = ui.textW(hints[i].action, font, Face::BODY);
+        if (x + kw + aw + 8 > W - padX) break;  // no room: stop, keep the first hints
+        ui.text(x, y, hints[i].key, font, keyCol, Face::BODY, Align::LEFT);
+        ui.text(x + kw + 6, y, hints[i].action, font, actCol, Face::BODY, Align::LEFT);
+        x += kw + aw + 20;
+    }
+}
+
 static void drawUI(const AppConfig& cfg, AppState& st, UI& ui, double dt, const std::string& baseDir) {
     const int W = cfg.logicalW, H = cfg.logicalH;
     // Background: clear, then a theme image (per-system or global default) or a
     // procedural gradient fallback, with an optional dim overlay for legibility.
     ui.clear(hex(0x141a22));
     std::string theme = cfg.defaultBackground;
-    if (st.mode == AppState::Mode::RomList && st.curSysConfig)
+    if (st.mode == AppState::Mode::Systems)
+        theme = cfg.systemsBackground.empty() ? cfg.defaultBackground : cfg.systemsBackground;
+    else if (st.mode == AppState::Mode::RomList && st.curSysConfig)
         theme = st.curSysConfig->background.empty() ? cfg.defaultBackground : st.curSysConfig->background;
     SDL_Texture* bg = st.backgrounds.load(theme);
     if (bg) {
@@ -800,7 +2987,7 @@ static void drawUI(const AppConfig& cfg, AppState& st, UI& ui, double dt, const 
     // Draw title (system name/logo)
     int padX = cfg.logicalW * 0.02f;
     int padY = cfg.logicalH * 0.02f;
-    int titleFont = int(cfg.logicalH * 0.05f);
+    int titleFont = fontPx(cfg, 0.05, cfg.chromeScale);
     if (st.mode == AppState::Mode::Systems) {
         // Always show "Systems" title
         uint32_t sysColor = cfg.themeLayout.systemTextColor;
@@ -812,66 +2999,271 @@ static void drawUI(const AppConfig& cfg, AppState& st, UI& ui, double dt, const 
         }
         ui.text(padX, padY, "Systems", titleFont, hex(sysColor));
     } else if (st.mode == AppState::Mode::RomList && st.curSysConfig) {
-        // Get title config (system-specific or global)
+        // Title config (system-specific or global). The console name is the
+        // top-left title of every rom view; a theme logo replaces the text when
+        // one is configured and actually present.
         SystemTitleConfig titleCfg = cfg.themeLayout.title;
+        uint32_t titleColor = titleCfg.textColor;
         if (st.curSysConfig) {
             auto sysIt = cfg.systemThemeLayouts.find(st.curSysConfig->name);
             if (sysIt != cfg.systemThemeLayouts.end()) {
                 titleCfg = sysIt->second.title;
+                if (sysIt->second.systemTextColor) titleColor = sysIt->second.systemTextColor;
             }
         }
-        if (titleCfg.visible) {
-            int titleX = (int)titleCfg.x;
-            int titleY = (int)titleCfg.y;
-            int titleFont = titleCfg.fontSize > 0 ? (int)titleCfg.fontSize : int(cfg.logicalH * 0.05f);
-            std::string title = std::string("ROMs: ") + st.curSystem;
-            // Try to render logo if configured
-            std::string logoPath;
-            if (!titleCfg.logo.empty()) {
-                logoPath = joinPath(baseDir, "themes/" + st.curSysConfig->name + "/media/logos/" + titleCfg.logo);
-                if (!fileExists(logoPath)) {
-                    // Try without system subfolder
-                    logoPath = joinPath(baseDir, "themes/logos/" + titleCfg.logo);
-                }
-                if (!fileExists(logoPath)) {
-                    // Try in themes folder
-                    logoPath = joinPath(baseDir, "themes/" + titleCfg.logo);
+        int titleX = titleCfg.x > 0 ? (int)titleCfg.x : padX;
+        int titleY = titleCfg.y > 0 ? (int)titleCfg.y : padY;
+        int font = titleCfg.fontSize > 0 ? (int)(titleCfg.fontSize * cfg.chromeScale)
+                                         : fontPx(cfg, 0.05, cfg.chromeScale);
+        std::string title = systemDisplayName(cfg, st.curSystem);
+
+        std::string logoPath;
+        if (titleCfg.visible && !titleCfg.logo.empty()) {
+            logoPath = joinPath(baseDir, "themes/" + st.curSysConfig->name + "/media/logos/" + titleCfg.logo);
+            if (!fileExists(logoPath)) logoPath = joinPath(baseDir, "themes/logos/" + titleCfg.logo);
+            if (!fileExists(logoPath)) logoPath = joinPath(baseDir, "themes/" + titleCfg.logo);
+        }
+        if (!logoPath.empty() && fileExists(logoPath)) {
+            SDL_Surface* logoSur = IMG_Load(logoPath.c_str());
+            if (logoSur) {
+                SDL_Texture* logoTex = SDL_CreateTextureFromSurface(ui.getRenderer(), logoSur);
+                SDL_FreeSurface(logoSur);
+                if (logoTex) {
+                    // Scale the logo to the title height.
+                    int logoW, logoH;
+                    SDL_QueryTexture(logoTex, nullptr, nullptr, &logoW, &logoH);
+                    float scale = (float)font / (float)logoH;
+                    SDL_Rect logoRect{titleX, titleY, (int)(logoW * scale), font};
+                    SDL_RenderCopy(ui.getRenderer(), logoTex, nullptr, &logoRect);
+                    SDL_DestroyTexture(logoTex);
                 }
             }
-            if (!logoPath.empty() && fileExists(logoPath)) {
-                // Render logo image
-                SDL_Surface* logoSur = IMG_Load(logoPath.c_str());
-                if (logoSur) {
-                    SDL_Texture* logoTex = SDL_CreateTextureFromSurface(ui.getRenderer(), logoSur);
-                    SDL_FreeSurface(logoSur);
-                    if (logoTex) {
-                        // Scale logo to fit within title area (use titleFont as height)
-                        int logoW, logoH;
-                        SDL_QueryTexture(logoTex, nullptr, nullptr, &logoW, &logoH);
-                        float scale = (float)titleFont / (float)logoH;
-                        int scaledW = (int)(logoW * scale);
-                        SDL_Rect logoRect{titleX, titleY, scaledW, titleFont};
-                        SDL_RenderCopy(ui.getRenderer(), logoTex, nullptr, &logoRect);
-                        SDL_DestroyTexture(logoTex);
+        } else {
+            ui.text(titleX, titleY, title, font, hex(titleColor));
+        }
+    }
+    // Status cluster (top right): Wi-Fi icon, battery widget + percentage, clock.
+    // All three widgets are drawn in the same box so they read as one row: the
+    // text height sets the icon and battery heights. The layout name Select / X is
+    // cycling through sits just below it.
+    {
+        int statusFont = fontPx(cfg, 0.030, cfg.chromeScale);
+        int boxH = ui.textH(statusFont, Face::BODY);
+        int gap = int(cfg.logicalH * 0.012f);
+        int wifiW = int(boxH * 1.4f);
+        int batH = boxH;
+        int batW = int(batH * 1.7f);
+        std::string pct = st.status.battery < 0 ? std::string("-")
+                                                : std::to_string(st.status.battery) + "%";
+        std::string timeStr = st.status.clock;
+        int pctW = ui.textW(pct, statusFont, Face::BODY);
+        int timeW = ui.textW(timeStr, statusFont, Face::BODY);
+        // A widget is only drawn when the board actually has the hardware: no
+        // wireless interface means no Wi-Fi glyph, no power_supply entry means no
+        // battery. Boards that report the hardware keep showing it even when the
+        // value is forced from config.ini.
+        bool showWifi = cfg.statusWifi >= 0 || !st.status.wifiName.empty();
+        bool showBat = cfg.statusBattery >= 0 || st.status.battery >= 0;
+        if (cfg.statusVisible) {
+            int total = timeW;
+            if (showWifi) total += wifiW + gap;
+            if (showBat) total += batW + 2 + pctW + gap;
+            int x = W - padX - total;
+            int y = padY;
+            if (showWifi) {
+                drawWifiGlyph(ui, x, y, wifiW, boxH, st.status.wifi ? hex(0x6fd6a1, 230) : hex(0x8b98a6, 120));
+                x += wifiW + gap;
+            }
+            if (showBat) {
+                Col batFill = batteryColor(st.status.battery);
+                Col batBorder = st.status.charging ? hex(0x7fc9e0, 220) : hex(0x9fb0c0, 170);
+                drawBatteryGlyph(ui, x, y, batW, batH, st.status.battery, batFill, batBorder);
+                x += batW + 2;
+                ui.text(x, y, pct, statusFont, batFill, Face::BODY, Align::LEFT);
+                x += pctW + gap;
+            }
+            ui.text(x, y, timeStr, statusFont, hex(0xdfe6ee, 220), Face::BODY, Align::LEFT);
+        }
+        int viewFont = fontPx(cfg, 0.022, cfg.chromeScale);
+        ui.text(W - padX, padY + boxH + 2, currentViewName(st), viewFont, hex(0x93a3b4, 150), Face::BODY, Align::RIGHT);
+    }
+    // List items: the row pitch is the height of the rom name plus a gap, so the
+    // number of lines follows the text size (see listRowH/listLines).
+    // Systems grid view: uniform cards of system icons + labels on the systems
+    // screen (G toggles it with the horizontal strip), mirroring the rom grid.
+    if (st.mode == AppState::Mode::Systems && st.systemsGrid) {
+        int totalItems = (int)st.systems.size();
+        if (totalItems > 0) {
+            GridGeom g = systemsGridGeom(cfg, viewSettings(st));
+            int gridCols = g.cols;
+            int gridRows = g.rows;
+            int gridX = (int)g.area.x;
+            int gridY = (int)g.area.y;
+            int gridW = (int)g.area.w;
+            int gridH = (int)g.area.h;
+            int gap = 12;
+            int cellW = (gridW - gap * (gridCols - 1)) / gridCols;
+            int cellH = (gridH - gap * (gridRows - 1)) / gridRows;
+            int textSz = std::max(10, fontPx(cfg, 0.022, cfg.titleScale));
+            const int cardPad = 6;
+            int labelH = textSz + 10;
+            int totalRows = (totalItems + gridCols - 1) / gridCols;
+            int visibleRows = std::clamp(gridRows, 1, totalRows);
+            int maxScroll = std::max(0, totalRows - visibleRows);
+            st.sysGridScroll = std::clamp(st.sysGridScroll, 0, maxScroll);
+            uint32_t sysColor = cfg.themeLayout.systemTextColor;
+            if (st.curSysConfig) {
+                auto sysIt = cfg.systemThemeLayouts.find(st.curSysConfig->name);
+                if (sysIt != cfg.systemThemeLayouts.end()) sysColor = sysIt->second.systemTextColor;
+            }
+            SDL_Rect gClip{gridX, gridY, gridW, gridH};
+            SDL_RenderSetClipRect(ui.getRenderer(), &gClip);
+            for (int row = 0; row < visibleRows; ++row) {
+                for (int col = 0; col < gridCols; ++col) {
+                    int sysIdx = (st.sysGridScroll + row) * gridCols + col;
+                    if (sysIdx >= totalItems) break;
+                    int drawX = gridX + col * (cellW + gap);
+                    int drawY = gridY + row * (cellH + gap);
+                    bool isCurrent = (row == st.sysGridRow && col == st.sysGridCol);
+                    ui.box(drawX, drawY, cellW, cellH, hex(0x1A232E), isCurrent ? hex(cfg.highlightColor) : hex(0x394453), 1);
+                    int iconAreaH = cellH - labelH - cardPad;
+                    SDL_Texture* tex = st.covers.loadCover(cfg.systems.at(st.systems[sysIdx]), st.systems[sysIdx]);
+                    if (tex) {
+                        int tw = 1, th = 1;
+                        if (!st.covers.getTextureSize(tex, tw, th) || tw <= 0 || th <= 0) { tw = 1; th = 1; }
+                        float scale = std::min((float)(cellW - 2 * cardPad) / tw, (float)iconAreaH / th);
+                        int iconW = std::max(1, (int)(tw * scale));
+                        int iconH = std::max(1, (int)(th * scale));
+                        int iconX = drawX + (cellW - iconW) / 2;
+                        int iconY = drawY + cardPad + (iconAreaH - iconH) / 2;
+                        SDL_Rect imgR{iconX, iconY, iconW, iconH};
+                        SDL_RenderCopy(ui.getRenderer(), tex, nullptr, &imgR);
+                        // System name inside the card, along its bottom edge.
+                        ui.textFit(drawX + cellW / 2, drawY + cellH - textSz - 4, cellW - 12,
+                                   systemTileLabel(cfg, st.systems[sysIdx]), textSz, hex(sysColor), Face::DISPLAY, Align::CENTER);
+                    } else {
+                        // No console art available: the name is the tile art.
+                        ui.textFit(drawX + cellW / 2, drawY + (cellH - labelH) / 2, cellW - 16,
+                                   systemTileLabel(cfg, st.systems[sysIdx]), std::max(textSz, fontPx(cfg, 0.05, cfg.chromeScale)),
+                                   hex(sysColor), Face::DISPLAY, Align::CENTER);
                     }
                 }
-            } else {
-                // Render text title
-                uint32_t titleColor = titleCfg.textColor;
-                ui.text(titleX, titleY, title, titleFont, hex(titleColor));
             }
+            SDL_RenderSetClipRect(ui.getRenderer(), nullptr);
+            // Page indicators when the grid can scroll up/down.
+            if (st.sysGridScroll > 0)
+                ui.text(gridX + gridW / 2, gridY - 14, "\xe2\x86\x91", fontPx(cfg, 0.025, cfg.chromeScale), hex(sysColor, 128), Face::BODY, Align::CENTER);
+            if (st.sysGridScroll < maxScroll)
+                ui.text(gridX + gridW / 2, gridY + gridH + 4, "\xe2\x86\x93", fontPx(cfg, 0.025, cfg.chromeScale), hex(sysColor, 128), Face::BODY, Align::CENTER);
         }
     }
-    // List items
-    int startY = cfg.logicalH * 0.1f;
-    int itemH = cfg.logicalH * 0.06f;
-    if (st.mode == AppState::Mode::Systems) {
-    uint32_t sysListColor = cfg.themeLayout.systemTextColor;
-    for (size_t i=0; i<st.systems.size(); ++i) {
-        int y = startY + int(i)*itemH;
-        if (i==size_t(st.idx)) ui.rect(padX, y-5, cfg.logicalW-padX*2, itemH, hex(0x555555, 128));
-        ui.text(padX, y, st.systems[i], titleFont*0.7f, hex(sysListColor));
-    }
+    if (st.mode == AppState::Mode::Systems && !st.systemsGrid) {
+        int totalItems = (int)st.systems.size();
+        if (totalItems > 0) {
+            int padX = (int)(cfg.logicalW * 0.02f);
+            int numTiles = systemsStripTiles(cfg, st);
+            const LayoutRect& sArea = cfg.themeLayout.horizontalArea;
+            int hX = sArea.x > 0 ? (int)sArea.x : padX;
+            int hW = sArea.w > 0 ? (int)sArea.w : cfg.logicalW - padX*2;
+            int hY = sArea.y > 0 ? (int)sArea.y : (int)(cfg.logicalH * 0.22f);
+            int hH = sArea.h > 0 ? (int)sArea.h : (int)(cfg.logicalH * 0.62f);
+            int gap = cfg.themeLayout.horizontalGap;  // horizontal spacing between tiles
+            int coverW = std::max(1, (hW - gap * (numTiles - 1)) / numTiles);
+            int totalCoverWidth = numTiles * (coverW + gap) - gap;
+            int textSz = std::max(10, fontPx(cfg, 0.022, cfg.titleScale));
+            const int cardPad = 8;               // padding between card edge and icon
+            int labelH = textSz + 12;            // band inside the card for the system name
+            // Uniform tile height: a ~4:3 icon plus the label band, capped by the strip.
+            int tileH = std::min(hH, (int)(coverW * 0.75f) + labelH + 2 * cardPad);
+            int stripTop = hY + (hH - tileH) / 2; // center the uniform tiles in the strip
+            int visibleCount = numTiles;
+            int maxScroll = std::max(0, totalItems - visibleCount);
+            bool cyclic = systemsStripWrap(cfg, st) && totalItems > visibleCount;
+            if (!cyclic) st.scrollX = std::max(0, std::min(st.scrollX, maxScroll));
+            float scrollAnimX = st.scrollAnimating ? st.scrollAnimX : (float)st.scrollX;
+            if (st.scrollAnimating) {
+                float diff = (float)st.scrollX - scrollAnimX;
+                // Snap only when the remaining offset is under half a pixel (measured
+                // in pixels, not slots, like the rom horizontal view), so the strip
+                // eases smoothly all the way into position instead of jumping.
+                if (std::fabs(diff) * (float)(coverW + gap) < 0.5f) {
+                    // A cyclic strip scrolls through unbounded positions (-1, N, N+1...);
+                    // fold back into [0, N) once settled so the numbers never grow.
+                    if (cyclic) st.scrollX = wrapIndex(st.scrollX, totalItems);
+                    scrollAnimX = (float)st.scrollX;
+                    st.scrollAnimating = false;
+                    st.scrollAnimX = scrollAnimX;
+                } else {
+                    scrollAnimX += diff * (1.0f - std::exp(-12.0f * (float)dt));
+                    st.scrollAnimX = scrollAnimX;
+                }
+            }
+            int firstSlot = (int)std::floor(scrollAnimX) - 1;
+            int lastSlot = (int)std::ceil(scrollAnimX) + numTiles;
+            if (!cyclic) {
+                firstSlot = std::max(firstSlot, 0);
+                lastSlot = std::min(lastSlot, totalItems - 1);
+            }
+            // Clip horizontally (tiles sliding in/out must not bleed past the strip)
+            // but extend it vertically so zoomed tiles and labels are not cut off.
+            SDL_Rect hClip{hX, stripTop - 40, hW, tileH + 80};
+            SDL_RenderSetClipRect(ui.getRenderer(), &hClip);
+            uint32_t sysColor = cfg.themeLayout.systemTextColor;
+            if (st.curSysConfig) {
+                auto sysIt = cfg.systemThemeLayouts.find(st.curSysConfig->name);
+                if (sysIt != cfg.systemThemeLayouts.end()) sysColor = sysIt->second.systemTextColor;
+            }
+            for (int slot = firstSlot; slot <= lastSlot; ++slot) {
+                // In a cyclic strip slots map onto systems modulo N.
+                int sysIdx = cyclic ? wrapIndex(slot, totalItems) : slot;
+                float tileX = (float)hX + ((float)slot - scrollAnimX) * (float)(coverW + gap) + (float)(hW - totalCoverWidth) / 2.0f;
+                bool isCurrent = (sysIdx == st.idx);
+                // Zoom eases per tile: the outgoing card shrinks while the incoming
+                // one grows, matching the strip slide (no pop on selection change).
+                float zoomFactor = easeTileZoom(st.tileZoom, sysIdx, isCurrent ? 1.15f : 1.0f, (float)dt);
+                if (zoomFactor == 1.0f) st.tileZoom.erase(sysIdx);
+                int cellW = coverW, cellH = tileH;
+                int drawX = (int)std::lround(tileX), drawY = stripTop;
+                if (isCurrent) {
+                    cellW = (int)(coverW * zoomFactor);
+                    cellH = (int)(tileH * zoomFactor);
+                    drawX = (int)std::lround(tileX) - (cellW - coverW) / 2;
+                    drawY = stripTop - (cellH - tileH) / 2;
+                }
+                // Uniform card: every tile has the exact same size.
+                ui.box(drawX, drawY, cellW, cellH, hex(0x1A232E), isCurrent ? hex(cfg.highlightColor) : hex(0x394453), 1);
+                int iconAreaH = cellH - labelH - cardPad;
+                SDL_Texture* tex = st.covers.loadCover(cfg.systems.at(st.systems[sysIdx]), st.systems[sysIdx]);
+                if (tex) {
+                    int tw = 1, th = 1;
+                    if (!st.covers.getTextureSize(tex, tw, th) || tw <= 0 || th <= 0) {
+                        tw = 1; th = 1;
+                    }
+                    float scale = std::min((float)(cellW - 2 * cardPad) / tw, (float)iconAreaH / th);
+                    int iconW = std::max(1, (int)(tw * scale));
+                    int iconH = std::max(1, (int)(th * scale));
+                    int iconX = drawX + (cellW - iconW) / 2;
+                    int iconY = drawY + cardPad + (iconAreaH - iconH) / 2;
+                    SDL_Rect imgR{iconX, iconY, iconW, iconH};
+                    SDL_RenderCopy(ui.getRenderer(), tex, nullptr, &imgR);
+                    // System name sits inside the card, along its bottom edge.
+                    ui.textFit(drawX + cellW / 2, drawY + cellH - textSz - 5, cellW - 16,
+                               systemTileLabel(cfg, st.systems[sysIdx]), textSz, hex(sysColor), Face::DISPLAY, Align::CENTER);
+                } else {
+                    // No console art available: the name is the tile art.
+                    ui.textFit(drawX + cellW / 2, drawY + (cellH - labelH) / 2, cellW - 16,
+                               systemTileLabel(cfg, st.systems[sysIdx]), std::max(textSz, fontPx(cfg, 0.05, cfg.chromeScale)),
+                               hex(sysColor), Face::DISPLAY, Align::CENTER);
+                }
+            }
+            SDL_RenderSetClipRect(ui.getRenderer(), nullptr);
+            if (cyclic || st.scrollX > 0) {
+                ui.text(hX - 20, hY + hH / 2, "\xe2\x86\x90", fontPx(cfg, 0.03, cfg.chromeScale), hex(sysColor, 128), Face::BODY, Align::RIGHT);
+            }
+            if (cyclic || st.scrollX < maxScroll) {
+                ui.text(hX + hW + 15, hY + hH / 2, "\xe2\x86\x92", fontPx(cfg, 0.03, cfg.chromeScale), hex(sysColor, 128), Face::BODY, Align::LEFT);
+            }
+        }
     }
     if (st.mode == AppState::Mode::RomList) {
         // Get theme layout (system-specific or global)
@@ -899,20 +3291,35 @@ static void drawUI(const AppConfig& cfg, AppState& st, UI& ui, double dt, const 
                 int totalItems = (int)st.roms.size();
                 int listX = (int)listArea.x;
                 int listY = (int)listArea.y;
+                int listH = listAvailableHeight(ui, cfg, listArea);
+                // The text column stops short of the cover box, so the selection
+                // highlight and a scrolling name never run under the cover art.
+                int textGap = clampi((int)(cfg.logicalH * 0.03f), 10, 30);
                 int listW = (int)listArea.w;
-                int listH = (int)listArea.h;
-                int visibleItems = listH / itemH;
+                if (coverArea.x > listX)
+                    listW = std::min(listW, (int)coverArea.x - listX - textGap);
+                listW = std::max(40, listW);
+                int textSz = listTextSize(cfg);
+                int rowH = listRowH(ui, cfg);
+                int lineH = ui.textH(textSz, Face::BODY);
+                int visibleItems = std::max(1, (listH - lineH) / rowH + 1);
+                if (getenv("LAUNCHER_DEBUG"))
+                    std::fprintf(stderr, "list: area %dx%d font %d line %d row %d -> %d lines\n",
+                                 listW, listH, textSz, lineH, rowH, visibleItems);
+                // The View panel can shrink the number of lines shown.
+                int lines = viewSettings(st).lines;
+                if (lines > 0) visibleItems = std::min(visibleItems, lines);
                 if (visibleItems < 1) visibleItems = 1;
                 int startIdx = std::max(0, st.idx - visibleItems / 2);
                 int endIdx = std::min(startIdx + visibleItems, totalItems);
-                int textSz = titleFont * 0.7f;
                 SDL_Rect listClip{listX, listY, listW, listH};
                 SDL_RenderSetClipRect(ui.getRenderer(), &listClip);
                 for (int i=startIdx; i<endIdx; ++i) {
                     int screenIdx = i - startIdx;
-                    int y = listY + screenIdx*itemH;
-                    if (i==st.idx) ui.rect(listX, y-5, listW, itemH, hex(0x555555, 128));
-                    std::string name = resolveRomName(st.roms[i]);
+                    int yTop = listY + screenIdx * rowH;
+                    int textY = yTop;
+                    if (i==st.idx) ui.rect(listX, yTop, listW, rowH, hex(0x555555, 128));
+                    std::string name = romLabel(st, st.roms[i], cfg);
                     if (i == st.idx) {
                         float scrollSpeed = cfg.logicalW * 0.15f;
                         int fw = ui.textW(name, textSz, Face::BODY);
@@ -951,17 +3358,18 @@ static void drawUI(const AppConfig& cfg, AppState& st, UI& ui, double dt, const 
                                 break;
                             }
                             int drawX = listX - (int)st.marquee.offset;
-                            ui.text(drawX, y, name, textSz, hex(listColor));
+                            ui.text(drawX, textY, name, textSz, hex(listColor));
                         } else {
-                            ui.text(listX, y, name, textSz, hex(listColor));
+                            ui.text(listX, textY, name, textSz, hex(listColor));
                         }
                     } else {
-                        ui.text(listX, y, name, textSz, hex(listColor));
+                        ui.text(listX, textY, name, textSz, hex(listColor));
                     }
                     }
                 }
             SDL_RenderSetClipRect(ui.getRenderer(), nullptr);
-            // Draw cover art for current item (outside list clip, only when NOT in grid or horizontal view)
+            // Cover art for the selected rom, plus the gamelist metadata under it
+            // (only when NOT in grid or horizontal view).
             if (st.curSysConfig && !st.gridView && !st.horizontalView) {
                 bool shadowOn = cfg.themeLayout.shadowEnabled;
                 int shadowOff = cfg.themeLayout.shadowOffset;
@@ -972,10 +3380,43 @@ static void drawUI(const AppConfig& cfg, AppState& st, UI& ui, double dt, const 
                         shadowOff = sysIt->second.shadowOffset;
                     }
                 }
+
+                // Align the cover column with the first rom label so the cover's
+                // top edge sits on the same line as the list text. Metadata stays
+                // below the cover, in the remainder of the cover box.
+                int firstTextTop = (int)listArea.y;
+                int coverTop = std::max((int)coverArea.y, firstTextTop);
+                if (coverTop >= (int)coverArea.y + (int)coverArea.h)
+                    coverTop = (int)coverArea.y;
+
+                // The metadata viewport ends at the bottom edge of the last visible
+                // rom line in the list. That keeps the cover description aligned with
+                // the visible text column instead of extending past it toward the
+                // hint bar.
+                int metadataBottom = lastListTextBottom(ui, cfg, st);
+                metadataBottom = std::min(metadataBottom, cfg.logicalH - 12);
+                if (metadataBottom < coverTop + 40)
+                    metadataBottom = cfg.logicalH - 12;
+
+                int metaFont = clampi(fontPx(cfg, 0.026, cfg.titleScale), 11, 20);
+                int metaLineH = metaFont + 5;
+                int metaPad = 11;
+                int metaW = std::max(24, (int)coverArea.w - 8);
+                int metaBudget = clampi((int)(cfg.logicalH * 0.26f), 30, 180);
+                int maxMetaLines = std::max(1, (metaBudget - metaPad) / metaLineH);
+                const MetaBlock& initialBlock =
+                    metaBlock(ui, st, st.roms[st.idx], metaW, metaFont, maxMetaLines,
+                              cfg.showDescriptions);
+                int metaH = initialBlock.lines.empty() ? 0 : (int)initialBlock.lines.size() * metaLineH + metaPad;
+                int coverBottom = std::min(cfg.logicalH - 12, (int)coverArea.y + (int)coverArea.h);
+                int covH = std::max((int)(cfg.logicalH * 0.22f), coverBottom - coverTop - metaH);
+
+                int coverVisualBottom = coverTop + covH;
+
                 SDL_Texture* tex = st.covers.loadCover(*st.curSysConfig, st.roms[st.idx]);
                 if (tex) {
                     int cw = (int)coverArea.w;
-                    int ch = (int)coverArea.h;
+                    int ch = covH;
                     uint32_t h2 = fnv1a(st.curSysConfig->name) * 131u + fnv1a(st.roms[st.idx]);
                     int tw = st.covers.texW.count(h2) ? st.covers.texW[h2] : 1;
                     int th = st.covers.texH.count(h2) ? st.covers.texH[h2] : 1;
@@ -983,7 +3424,8 @@ static void drawUI(const AppConfig& cfg, AppState& st, UI& ui, double dt, const 
                     int drawW = (int)(tw * scale);
                     int drawH = (int)(th * scale);
                     int dx = (int)coverArea.x + (cw - drawW) / 2;
-                    int dy = (int)coverArea.y + (ch - drawH) / 2;
+                    int dy = coverTop;
+
                     if (shadowOn) {
                         uint32_t h2 = fnv1a(st.curSysConfig->name) * 131u + fnv1a(st.roms[st.idx]);
                         SDL_Texture* shadowTex = st.covers.shadowTexCache.count(h2) ? st.covers.shadowTexCache[h2] : nullptr;
@@ -991,14 +3433,45 @@ static void drawUI(const AppConfig& cfg, AppState& st, UI& ui, double dt, const 
                         int shadowH = st.covers.shadowTexH.count(h2) ? st.covers.shadowTexH[h2] : 0;
                         drawCachedShadow(ui.getRenderer(), dx, dy, drawW, drawH, shadowTex, shadowW, shadowH, shadowOff);
                     }
+
                     SDL_Rect rc{dx, dy, drawW, drawH};
                     SDL_RenderCopyEx(ui.getRenderer(), tex, nullptr, &rc, 0.0, nullptr, SDL_FLIP_NONE);
+                    coverVisualBottom = dy + drawH;
+                }
+
+                int metaTextH = ui.textH(metaFont, Face::BODY);
+                int availableMetaHeight = metadataBottom - (coverVisualBottom + metaPad);
+                int finalMaxMetaLines = availableMetaHeight >= metaTextH
+                                        ? (availableMetaHeight - metaTextH) / metaLineH + 1
+                                        : 0;
+                const MetaBlock& block =
+                    metaBlock(ui, st, st.roms[st.idx], metaW, metaFont, finalMaxMetaLines,
+                              cfg.showDescriptions);
+
+                if (!block.lines.empty()) {
+                    int metaX = (int)coverArea.x + 4;
+                    // Put the metadata just below the drawn cover art, not at the
+                    // bottom of the unused cover box. The description viewport is
+                    // then allowed to grow down to the bottom edge of the visible
+                    // list text.
+                    int metaY = coverVisualBottom + metaPad;
+                    metaY = std::min(metaY, metadataBottom - ((int)block.lines.size() - 1) * metaLineH - metaTextH);
+                    metaY = std::max(metaY, coverTop);
+                    ui.line(metaX, metaY - 4, metaX + metaW, metaY - 4, hex(0x394453, 150));
+                    for (size_t i = 0; i < block.lines.size(); i++)
+                        ui.textFit(metaX, metaY + (int)i * metaLineH, metaW, block.lines[i],
+                                   metaFont, block.cols[i], Face::BODY, Align::LEFT);
+                }
+                if (getenv("LAUNCHER_DEBUG")) {
+                    std::fprintf(stderr,
+                                 "metadata: cover bottom %d bottom margin %d lines %d\n",
+                                 coverVisualBottom, metadataBottom, (int)block.lines.size());
                 }
             }
         }
        // Grid view
        if (st.mode == AppState::Mode::RomList && st.gridView && st.roms.size() > 0) {
-           GridGeom g = gridGeom(cfg, st.curSysConfig);
+           GridGeom g = gridGeom(cfg, st.curSysConfig, viewSettings(st));
            LayoutRect gridArea = g.area;
            int gridCols = g.cols;
            int gridRows = g.rows;
@@ -1033,7 +3506,7 @@ static void drawUI(const AppConfig& cfg, AppState& st, UI& ui, double dt, const 
                    drawY = cy + (cellH - drawH) / 2;
                }
               // Draw cover (track bottom edge for text positioning)
-              int textSz = int(cfg.logicalH * 0.02f);
+              int textSz = fontPx(cfg, 0.026, cfg.titleScale);
               bool shadowOn = cfg.themeLayout.shadowEnabled;
               int shadowOff = cfg.themeLayout.shadowOffset;
               if (st.curSysConfig) {
@@ -1051,7 +3524,7 @@ static void drawUI(const AppConfig& cfg, AppState& st, UI& ui, double dt, const 
                       uint32_t h2 = fnv1a(st.curSysConfig->name) * 131u + fnv1a(st.roms[romIdx]);
                       int tw = st.covers.texW.count(h2) ? st.covers.texW[h2] : 1;
                       int th = st.covers.texH.count(h2) ? st.covers.texH[h2] : 1;
-                      int textAreaH = textSz + 8;
+                      int textAreaH = ui.textH(textSz, Face::BODY) + 6;
                        int coverH = cellH - textAreaH;
                        float scale = std::min((float)drawW / tw, (float)(drawH - textAreaH) / th);
                        dw = (int)(tw * scale);
@@ -1070,8 +3543,7 @@ if (shadowOn) {
                       SDL_RenderCopyEx(ui.getRenderer(), tex, nullptr, &rc, 0.0, nullptr, SDL_FLIP_NONE);
                   }
               }
-                std::string name = resolveRomName(st.roms[romIdx]);
-                int textY = (coverBottom > 0) ? (coverBottom + 4) : (drawY + 4 + (drawH - (textSz + 8)) + 4);
+                std::string name = romLabel(st, st.roms[romIdx], cfg);
                 uint32_t romColor = cfg.themeLayout.romListTextColor;
                 if (st.curSysConfig) {
                     auto sysIt = cfg.systemThemeLayouts.find(st.curSysConfig->name);
@@ -1079,7 +3551,17 @@ if (shadowOn) {
                         romColor = sysIt->second.romListTextColor;
                     }
                 }
-                ui.textFit(drawX + drawW / 2, textY, drawW, name, textSz, hex(romColor), Face::BODY, Align::CENTER);
+                if (coverBottom > 0) {
+                    ui.textFit(drawX + drawW / 2, coverBottom + 4, cellW - 12, name, textSz,
+                               hex(romColor), Face::BODY, Align::CENTER);
+                } else {
+                    // No cover art: the ROM name is the tile.
+                    ui.box(drawX, drawY, drawW, drawH, hex(0x1A232E),
+                           isCurrent ? hex(cfg.highlightColor) : hex(0x394453), 1);
+                    ui.textFit(drawX + drawW / 2, drawY + (drawH - textSz) / 2, drawW - 12, name,
+                               std::max(textSz, fontPx(cfg, 0.045, cfg.titleScale)), hex(romColor),
+                               Face::DISPLAY, Align::CENTER);
+                }
           }
     }
     // Horizontal cover art view
@@ -1093,7 +3575,7 @@ if (shadowOn) {
                 shadowOff = sysIt->second.shadowOffset;
             }
         }
-        HorizontalLayout hl = horizontalLayout(cfg, st.curSysConfig);
+        HorizontalLayout hl = horizontalLayout(cfg, st.curSysConfig, viewSettings(st));
         LayoutRect hArea = hl.area;
         int horizontalTiles = hl.tiles;
         int totalItems = (int)st.roms.size();
@@ -1102,13 +3584,22 @@ if (shadowOn) {
         int hY = (int)hArea.y;
         int hW = (int)hArea.w;
         int hH = (int)hArea.h;
-        int coverW = (hW - 15 * (horizontalTiles - 1)) / horizontalTiles;
+        int gap = hl.gap;  // cartridge spacing (theme-configurable via hlist_gap)
+        int coverW = std::max(1, (hW - gap * (horizontalTiles - 1)) / horizontalTiles);
         int coverH = hH;
-        int gap = 15;
         int totalCoverWidth = horizontalTiles * (coverW + gap) - gap;
         int startX = hX;
         int visibleCount = horizontalTiles;
         int maxScroll = std::max(0, totalItems - visibleCount);
+        // Fewer roms than slots (a system with one or two games): the row would
+        // otherwise hug the left edge of the strip, so centre the cartridges.
+        if (totalItems < horizontalTiles) {
+            int groupW = totalItems * (coverW + gap) - gap;
+            if (groupW > 0 && groupW < hW) startX = hX + (hW - groupW) / 2;
+        }
+        if (getenv("LAUNCHER_DEBUG"))
+            std::fprintf(stderr, "strip tiles=%d items=%d coverW=%d hW=%d startX=%d anim=%.2f\n",
+                         horizontalTiles, totalItems, coverW, hW, startX, st.scrollAnimX);
         // Smooth animation: ease scrollAnimX toward scrollX. Frame-rate independent,
         // and snaps once the remaining distance is under half a pixel.
         if (st.scrollAnimating) {
@@ -1125,24 +3616,8 @@ if (shadowOn) {
                 st.scrollAnimX += diff * (1.0f - std::exp(-speed * (float)dt));
             }
         }
-        // Tile zoom animation: ease zoomFactor toward 1.1 when selection changes
-        if (st.zoomedIdx == st.idx) {
-            float target = 1.1f;
-            float diff = target - st.zoomFactor;
-            if (std::fabs(diff) < 0.001f) {
-                st.zoomFactor = target;
-            } else {
-                st.zoomFactor += diff * (1.0f - std::exp(-30.0f * (float)dt));
-            }
-        } else if (st.zoomedIdx != -1) {
-            float diff = 1.0f - st.zoomFactor;
-            if (std::fabs(diff) < 0.001f) {
-                st.zoomFactor = 1.0f;
-                st.zoomedIdx = -1;
-            } else {
-                st.zoomFactor += diff * (1.0f - std::exp(-30.0f * (float)dt));
-            }
-        }
+        // Tile zoom is eased per tile in the draw loop below (easeTileZoom), so
+        // the zoom crossfades smoothly as the strip slides.
         // Draw every slot that overlaps the strip, positioned relative to the animated
         // scroll position (one extra tile on each side for items sliding in/out).
         // In a cyclic list slots map onto roms modulo N; otherwise slot == rom index.
@@ -1152,26 +3627,56 @@ if (shadowOn) {
             firstSlot = std::max(firstSlot, 0);
             lastSlot = std::min(lastSlot, totalItems - 1);
         }
-        SDL_Rect hClip{hX, hY, hW, hH};
+        int selTitleBottom = -1;
+        // On a 320x240 panel a label under every tile is illegible, so with
+        // stripLabels = selected only the current cartridge is named - in a size
+        // that can actually be read - and the neighbours stay bare.
+        int selTitleSz = clampi(fontPx(cfg, 0.055, cfg.titleScale), 12, 28);
+        bool onlySelLabels = cfg.stripLabelsSelectedOnly;
+        int selTitleAreaH = ui.textH(selTitleSz, Face::BODY) + 4;
+        uint32_t hColor = cfg.themeLayout.romListTextColor;
+        if (st.curSysConfig) {
+            auto sysIt = cfg.systemThemeLayouts.find(st.curSysConfig->name);
+            if (sysIt != cfg.systemThemeLayouts.end())
+                hColor = sysIt->second.romListTextColor;
+        }
+        bool currentHasArt = false;  // the selected tile carries cover art
+        // The selected tile grows by (zf - 1) / 2 * coverH above and below the strip.
+        // Portrait art (MAME box art, PSX/PC Engine covers) is height-limited, so that
+        // extra height lands outside a tight clip: the zoom animates but never shows.
+        // Clip only horizontally (sliding tiles must not bleed out of the strip) and
+        // leave the zoom room vertically, like the systems strip does.
+        int zoomRoom = clampi((int)(coverH * 0.12f) + 8, 8, 40);
+        SDL_Rect hClip{hX, hY - zoomRoom, hW, hH + 2 * zoomRoom};
         SDL_RenderSetClipRect(ui.getRenderer(), &hClip);
         for (int slot = firstSlot; slot <= lastSlot; ++slot) {
             int romIdx = wrapIndex(slot, totalItems);
             float itemX = (float)startX + ((float)slot - st.scrollAnimX) * (float)(coverW + gap);
             bool isCurrent = (romIdx == st.idx);
-            std::string name = resolveRomName(st.roms[romIdx]);
-            int textSz = int(cfg.logicalH * 0.02f);
-            int textAreaH = textSz + 8;
+            // Zoom eases per tile so the zoomed cartridge crossfades between the
+            // outgoing and incoming tiles while the strip slides.
+            float zf = easeTileZoom(st.tileZoom, romIdx, isCurrent ? 1.15f : 1.0f, (float)dt);
+            if (zf == 1.0f) st.tileZoom.erase(romIdx);
+            std::string name = romLabel(st, st.roms[romIdx], cfg);
+            int textSz = fontPx(cfg, 0.026, cfg.titleScale);
+            // When only the selected cartridge is named, every tile keeps the same
+            // label band: the title then has the whole width of the strip to run in
+            // and never overlaps a neighbour's cover, so long names are not cut off.
+            bool bigTitle = isCurrent && onlySelLabels;
+            int titleSz = bigTitle ? selTitleSz : textSz;
+            int textAreaH = onlySelLabels ? selTitleAreaH
+                                         : ui.textH(textSz, Face::BODY) + 6;
             int tileCoverH = coverH - textAreaH;
             int coverBottom = 0;
-            int dw = 0, dh = 0, adjCoverY = 0, textY = 0;
+            int dw = 0, dh = 0, adjCoverY = 0;
             int tileX = (int)std::lround(itemX);
             int drawW = coverW;
             int drawH = coverH;
             int drawX = tileX;
             int drawY = hY;
             if (isCurrent) {
-                drawW = (int)(coverW * st.zoomFactor);
-                drawH = (int)(coverH * st.zoomFactor);
+                drawW = (int)(coverW * zf);
+                drawH = (int)(coverH * zf);
                 drawX = tileX - (drawW - coverW) / 2;
                 drawY = hY - (drawH - coverH) / 2;
             }
@@ -1186,6 +3691,16 @@ if (shadowOn) {
                     dh = (int)(th * scale);
                     adjCoverY = drawY + (tileCoverH - dh) / 2;
                     coverBottom = adjCoverY + dh;
+                    if (isCurrent) {
+                        currentHasArt = true;
+                        // Use the unzoomed cover/title baseline so the subtitle does
+                        // not move with the zoom animation.
+                        int labelTextH = ui.textH(titleSz, Face::BODY);
+                        float baseScale = std::min((float)coverW / tw, (float)tileCoverH / th);
+                        int dh0 = std::max(1, (int)(th * baseScale));
+                        int adjCoverY0 = hY + (tileCoverH - dh0) / 2;
+                        selTitleBottom = adjCoverY0 + dh0 + 4 + labelTextH;
+                    }
                     if (shadowOn) {
                         uint32_t h2 = fnv1a(st.curSysConfig->name) * 131u + fnv1a(st.roms[romIdx]);
                         SDL_Texture* shadowTex = st.covers.shadowTexCache.count(h2) ? st.covers.shadowTexCache[h2] : nullptr;
@@ -1197,101 +3712,401 @@ if (shadowOn) {
                     SDL_RenderCopyEx(ui.getRenderer(), tex, nullptr, &rc, 0.0, nullptr, SDL_FLIP_NONE);
                 }
             }
-              textY = (coverBottom > 0) ? (coverBottom + 4) : (drawY + tileCoverH + 4);
-              uint32_t hColor = cfg.themeLayout.romListTextColor;
-              if (st.curSysConfig) {
-                  auto sysIt = cfg.systemThemeLayouts.find(st.curSysConfig->name);
-                  if (sysIt != cfg.systemThemeLayouts.end()) {
-                      hColor = sysIt->second.romListTextColor;
-                  }
+              if (coverBottom > 0) {
+                // In stripLabels = selected mode the name of the current cartridge is
+                // printed after the loop, pinned to the strip. Only the unselected
+                // tiles get a label here.
+                if (!isCurrent && !onlySelLabels) {
+                    ui.textFit(drawX + drawW / 2, coverBottom + 4, coverW, name, textSz,
+                               hex(hColor), Face::BODY, Align::CENTER);
+                }
+              } else {
+                // No cover art: the ROM name is the tile, so every slot keeps its name
+                // even when stripLabels = selected.
+                ui.box(drawX, drawY, drawW, tileCoverH, hex(0x1A232E),
+                       isCurrent ? hex(cfg.highlightColor) : hex(0x394453), 1);
+                int noArtSz = std::max(titleSz, fontPx(cfg, 0.045, cfg.titleScale));
+                ui.textFit(drawX + drawW / 2, drawY + (tileCoverH - noArtSz) / 2, coverW - 12, name,
+                           noArtSz, hex(hColor), Face::DISPLAY, Align::CENTER);
               }
-              ui.textFit(drawX + drawW / 2, textY, drawW, name, textSz, hex(hColor), Face::BODY, Align::CENTER);
-          }
-          SDL_RenderSetClipRect(ui.getRenderer(), nullptr);
-          uint32_t arrowCol = cfg.themeLayout.arrowColor;
-           if (st.curSysConfig) {
-               auto sysIt = cfg.systemThemeLayouts.find(st.curSysConfig->name);
-               if (sysIt != cfg.systemThemeLayouts.end()) {
-                   arrowCol = sysIt->second.arrowColor;
-               }
-           }
-           // Draw scroll indicators if there are more items
-           if (cyclic || st.scrollX > 0) {
-               // Left arrow
-               int arrowX = startX - 25;
-               int arrowY = hY + coverH / 2;
-               ui.text(arrowX, arrowY, "<", int(cfg.logicalH * 0.03f), hex(arrowCol, 128), Face::BODY, Align::RIGHT);
-           }
-           if (cyclic || st.scrollX < maxScroll) {
-              // Right arrow
-              int arrowX = startX + totalCoverWidth + 25;
-              int arrowY = hY + coverH / 2;
-              ui.text(arrowX, arrowY, ">", int(cfg.logicalH * 0.03f), hex(arrowCol, 128), Face::BODY, Align::LEFT);
+
+              if (isCurrent && selTitleBottom < 0) {
+                // No cover art: the tile’s text box is the selected title tile.
+                selTitleBottom = hY + tileCoverH + 4 + ui.textH(titleSz, Face::BODY);
+            }
+        }
+
+        // stripLabels = selected: the name of the highlighted cartridge is pinned to
+        // the strip instead of riding along with the sliding tile. It sits in the
+        // reserved label band under the slot the selection occupies - the centre of
+        // the strip while the strip is centred on it - and crossfades to the next
+        // name when the selection moves, exactly like the description underneath it.
+        if (onlySelLabels && totalItems > 0 && currentHasArt) {
+            std::string tKey = st.curSystem + "|" + st.roms[st.idx];
+            std::string newTitle = romLabel(st, st.roms[st.idx], cfg);
+            std::string prevTitleKey = st.titleKey;
+            if (tKey != st.titleKey) {
+                st.titleOldText = st.titleText;
+                st.titleKey = tKey;
+                st.titleText = newTitle;
+                // Only crossfade between two known titles: the first title of a
+                // freshly opened system appears without a fade.
+                st.titleFade = (st.titleOldText.empty() && !st.titleText.empty()) ? 1.0f : 0.0f;
+            } else {
+                st.titleText = newTitle;
+            }
+            // Same one-third-of-a-second crossfade as the description.
+            if (st.titleFade < 1.0f)
+                st.titleFade = std::min(1.0f, st.titleFade + (float)dt * cfg.fadeRate);
+
+            int titleH = ui.textH(selTitleSz, Face::BODY);
+            int titleY = hY + coverH - titleH - 2;   // bottom of the reserved label band
+            // The slot the selection sits in, measured from the strip grid rather
+            // than from the animated tile position: the caption does not slide.
+            int slot = std::clamp(st.hSelected, 0, visibleCount - 1);
+            int anchorX = startX + slot * (coverW + gap) + coverW / 2;
+            int boxW = 2 * std::min(anchorX - hX, hX + hW - anchorX);
+            int widest = std::max(ui.textW(st.titleOldText, selTitleSz, Face::BODY),
+                                  ui.textW(st.titleText, selTitleSz, Face::BODY));
+            if (widest > boxW) {   // too long for one slot: use the whole strip
+                boxW = hW - 4;
+                anchorX = hX + hW / 2;
+            }
+            if (getenv("LAUNCHER_DEBUG") && (st.titleFade < 1.0f || tKey != prevTitleKey))
+                std::fprintf(stderr, "title: scrollX=%d animX=%.2f slot=%d anchor=%d "
+                                     "boxW=%d fade=%.2f oldA=%d newA=%d hasArt=%d \"%s\" -> \"%s\"\n",
+                             st.scrollX, st.scrollAnimX, slot, anchorX, boxW, st.titleFade,
+                             st.titleFade < 1.0f ? (int)(255.0f * (1.0f - st.titleFade)) : 0,
+                             (int)(255.0f * st.titleFade), currentHasArt ? 1 : 0,
+                             st.titleOldText.c_str(), st.titleText.c_str());
+            auto drawTitle = [&](const std::string& text, Uint8 alpha) {
+                if (text.empty() || alpha == 0) return;
+                ui.textFit(anchorX, titleY, boxW, text, selTitleSz, hex(hColor, alpha),
+                           Face::BODY, Align::CENTER);
+            };
+            if (st.titleFade < 1.0f) {
+                Uint8 oldAlpha = (Uint8)clampi((int)(255.0f * (1.0f - st.titleFade)), 0, 255);
+                drawTitle(st.titleOldText, oldAlpha);
+            }
+            Uint8 newAlpha = (Uint8)clampi((int)(255.0f * st.titleFade), 0, 255);
+            drawTitle(st.titleText, newAlpha);
+            selTitleBottom = titleY + titleH;
+        }
+
+        SDL_RenderSetClipRect(ui.getRenderer(), nullptr);
+        uint32_t arrowCol = cfg.themeLayout.arrowColor;
+        if (st.curSysConfig) {
+            auto sysIt = cfg.systemThemeLayouts.find(st.curSysConfig->name);
+            if (sysIt != cfg.systemThemeLayouts.end()) {
+                arrowCol = sysIt->second.arrowColor;
+            }
+        }
+
+        // Draw scroll indicators if there are more items
+        if (cyclic || st.scrollX > 0) {
+            // Left arrow
+            int arrowX = startX - 25;
+            int arrowY = hY + coverH / 2;
+            ui.text(arrowX, arrowY, "<", fontPx(cfg, 0.03, cfg.chromeScale), hex(arrowCol, 128),
+                    Face::BODY, Align::RIGHT);
+        }
+        if (cyclic || st.scrollX < maxScroll) {
+            // Right arrow
+            int arrowX = startX + totalCoverWidth + 25;
+            int arrowY = hY + coverH / 2;
+            ui.text(arrowX, arrowY, ">", fontPx(cfg, 0.03, cfg.chromeScale), hex(arrowCol, 128),
+                    Face::BODY, Align::LEFT);
+        }
+
+        // Gamelist description of the selected rom, in a fixed viewport under the
+        // selected cover/title tile. It crossfades when the selected rom changes,
+        // instead of following the strip or zoom animation. The USER INTERFACE
+        // switch DESCRIPTIONS turns the whole block off.
+        if (cfg.showDescriptions && !st.roms.empty() &&
+            !st.menu.isVisible() && !st.view.isVisible()) {
+            const RomMeta* m = romMeta(st, st.roms[st.idx]);
+            std::string newKey = st.curSystem + "|" + st.roms[st.idx];
+            std::string newText = m ? (m->desc.empty() ? metaSummary(*m) : m->desc) : "";
+            if (getenv("LAUNCHER_DEBUG") && newKey != st.descKey)
+                std::fprintf(stderr, "desc: idx=%d rom=%s meta=%d textLen=%d\n",
+                             st.idx, st.roms[st.idx].c_str(), m ? 1 : 0, (int)newText.size());
+
+            if (newKey != st.descKey) {
+                st.descOldText = st.descText;
+                st.descOldScroll = st.descScroll;
+                st.descKey = newKey;
+                st.descText = newText;
+                st.descScroll = 0.0f;
+                st.descScrollPhase = 0;
+                st.descScrollTimer = 0.0f;
+                if (st.descOldText.empty() && !st.descText.empty()) {
+                    // First description of a freshly opened system: no fade needed.
+                    st.descFade = 1.0f;
+                    st.descOutFade = 1.0f;
+                    st.descDelayLeft = 0.0f;
+                } else {
+                    // The caption crossfades as soon as the selection moves. The
+                    // description clears at the same rate and then fades in
+                    // cfg.descDelay seconds later, so the title is read first.
+                    st.descFade = 0.0f;
+                    st.descOutFade = 0.0f;
+                    st.descDelayLeft = cfg.descDelay;
+                }
+            } else {
+                st.descText = newText;
+            }
+
+            // Same crossfade rate as the caption. The previous description clears
+            // first and the new one only starts fading in once that is done, which
+            // is also how the scroll loop returns to the top: the last lines fade
+            // out, the first lines fade back in.
+            if (st.descDelayLeft > 0.0f) {
+                st.descDelayLeft = std::max(0.0f, st.descDelayLeft - (float)dt);
+                st.descOutFade = std::min(1.0f, st.descOutFade + (float)dt * cfg.fadeRate);
+            } else {
+                if (st.descOutFade < 1.0f)
+                    st.descOutFade = std::min(1.0f, st.descOutFade + (float)dt * cfg.fadeRate);
+                else if (st.descFade < 1.0f)
+                    st.descFade = std::min(1.0f, st.descFade + (float)dt * cfg.fadeRate);
+            }
+
+            int descFont = clampi(fontPx(cfg, 0.032, cfg.titleScale), 12, 22);
+            int descTextH = ui.textH(descFont, Face::BODY);
+            int lineH = descTextH + 3;
+            // The description has the whole strip width to run in, not half the
+            // screen: at 320x240 that is 304 px, enough for two readable lines.
+            int maxW = hW;
+            int cx = std::clamp(hX + hW / 2, padX + maxW / 2, W - padX - maxW / 2);
+
+            int hintFont = clampi(fontPx(cfg, 0.024, cfg.chromeScale), 10, 20);
+            int hintReserve = ui.textH(hintFont, Face::BODY)
+                            + clampi((int)(cfg.logicalH * 0.03f), 6, 20);
+            int viewportBottom = H - hintReserve;
+
+            // 5-10 px below the unzoomed selected cover/title text baseline.
+            int pad = clampi((int)(cfg.logicalH * 0.014f), 5, 10);
+            int descY = selTitleBottom > 0 ? selTitleBottom + pad : hY + hH + pad;
+            descY = std::min(descY, viewportBottom - lineH);
+            descY = std::max(hY, descY);
+
+            // Keep at least two lines of description on this panel: tighten the
+            // leading first, then fall back to a smaller font if that is not enough.
+            int avail = viewportBottom - descY;
+            int maxLines = avail > 0 ? avail / lineH : 0;
+            if (maxLines < 2) {
+                int tightLineH = descTextH + 2;
+                if (avail / tightLineH >= 2) {
+                    lineH = tightLineH;
+                    maxLines = avail / lineH;
+                } else {
+                    int smallFont = clampi(fontPx(cfg, 0.026, cfg.titleScale), 10, descFont - 1);
+                    int smallTextH = ui.textH(smallFont, Face::BODY);
+                    int smallLineH = smallTextH + 2;
+                    if (avail / smallLineH >= 2) {
+                        descFont = smallFont;
+                        descTextH = smallTextH;
+                        lineH = smallLineH;
+                        maxLines = avail / lineH;
+                    }
+                }
+            }
+            maxLines = std::max(1, std::min(maxLines, 8));
+
+            uint32_t descColor = cfg.themeLayout.romListTextColor;
+            if (st.curSysConfig) {
+                auto sysIt = cfg.systemThemeLayouts.find(st.curSysConfig->name);
+                if (sysIt != cfg.systemThemeLayouts.end())
+                    descColor = sysIt->second.romListTextColor;
+            }
+
+            // The description is wrapped in full (no ellipsis) so a window of
+            // maxLines lines can slide over it when it is longer than the band.
+            const auto& fullLines = wrappedText(ui, newKey, st.descText, maxW, descFont, 32);
+            int scrollMax = ((int)fullLines.size() > maxLines)
+                            ? ((int)fullLines.size() - maxLines) * lineH : 0;
+
+            // Scroll loop: the first lines hold for descScrollHold seconds, the text
+            // then slides up at descScrollSpeed px/s until the last line fits, holds
+            // again, and the cycle restarts from the top.
+            if (cfg.descScroll && scrollMax > 0) {
+                if (st.descFade < 1.0f) {
+                    st.descScroll = 0.0f;  // still fading in: keep the top of the text
+                } else {
+                    st.descScrollTimer += (float)dt;
+                    if (st.descScrollPhase == 0) {
+                        if (st.descScrollTimer >= cfg.descScrollHold) {
+                            st.descScrollPhase = 1;
+                            st.descScrollTimer = 0.0f;
+                        }
+                    } else if (st.descScrollPhase == 1) {
+                        st.descScroll += (float)dt * cfg.descScrollSpeed;
+                        if (st.descScroll >= (float)scrollMax) {
+                            st.descScroll = (float)scrollMax;
+                            st.descScrollPhase = 2;
+                            st.descScrollTimer = 0.0f;
+                        }
+                    } else if (st.descScrollTimer >= cfg.descScrollHold) {
+                        // Wrap to the top with the same crossfade a selection change
+                        // uses, but without the descDelay.
+                        st.descOldText = st.descText;
+                        st.descOldScroll = st.descScroll;
+                        st.descScroll = 0.0f;
+                        st.descScrollPhase = 0;
+                        st.descScrollTimer = 0.0f;
+                        st.descFade = 0.0f;
+                        st.descOutFade = 0.0f;
+                        st.descDelayLeft = 0.0f;
+                    }
+                }
+            } else {
+                st.descScroll = 0.0f;
+                st.descScrollPhase = 0;
+                st.descScrollTimer = 0.0f;
+            }
+
+            if (getenv("LAUNCHER_DEBUG") &&
+                (st.descFade < 1.0f || st.descOutFade < 1.0f || st.descScroll > 0.0f))
+                std::fprintf(stderr, "desc: y=%d bottom=%d font=%d lineH=%d window=%d w=%d "
+                                     "lines=%d scroll=%.1f/%d phase=%d delayLeft=%.2f "
+                                     "fade=%.2f outFade=%.2f\n",
+                             descY, viewportBottom, descFont, lineH, maxLines, maxW,
+                             (int)fullLines.size(), st.descScroll, scrollMax,
+                             st.descScrollPhase, st.descDelayLeft, st.descFade,
+                             st.descOutFade);
+
+            // Everything the description draws is clipped to its own band, so a line
+            // sliding out of the top disappears behind the caption instead of
+            // overwriting the tiles.
+            SDL_Rect band{hX, descY, hW, viewportBottom - descY};
+            SDL_RenderSetClipRect(ui.getRenderer(), &band);
+
+            auto drawDescription = [&](const std::string& text, Uint8 alpha, float scroll) {
+                if (text.empty() || alpha == 0) return;
+                Col c = hex(descColor, alpha);
+                if (!cfg.descScroll) {
+                    const auto& lines = wrappedText(ui, newKey, text, maxW, descFont, maxLines);
+                    for (size_t i = 0; i < lines.size(); i++) {
+                        ui.textFit(cx, descY + (int)i * lineH, maxW, lines[i], descFont, c,
+                                   Face::BODY, Align::CENTER);
+                    }
+                    return;
+                }
+                const auto& lines = wrappedText(ui, newKey, text, maxW, descFont, 32);
+                for (size_t i = 0; i < lines.size(); i++) {
+                    int ly = descY + (int)(i * (float)lineH - scroll);
+                    if (ly + descTextH <= descY || ly >= viewportBottom) continue;
+                    // A line that is only partly inside the band (entering or leaving
+                    // the scroll window) fades instead of being sliced in half.
+                    float inside = std::min((float)(ly + descTextH - descY) / (float)descTextH,
+                                           (float)(viewportBottom - ly) / (float)descTextH);
+                    Uint8 a = (Uint8)clampi((int)(alpha * std::min(1.0f, inside)), 0, 255);
+                    if (a == 0) continue;
+                    ui.textFit(cx, ly, maxW, lines[i], descFont, hex(descColor, a),
+                               Face::BODY, Align::CENTER);
+                }
+            };
+
+            if (st.descOutFade < 1.0f) {
+                Uint8 oldAlpha = (Uint8)clampi((int)(255.0f * (1.0f - st.descOutFade)), 0, 255);
+                drawDescription(st.descOldText, oldAlpha, st.descOldScroll);
+            }
+            Uint8 newAlpha = (Uint8)clampi((int)(255.0f * st.descFade), 0, 255);
+            drawDescription(st.descText, newAlpha, st.descScroll);
+
+            SDL_RenderSetClipRect(ui.getRenderer(), nullptr);
         }
     }
+    // A launch that failed leaves a short note above the hint bar.
+    if (st.noticeTime > 0.0f) {
+        st.noticeTime -= (float)dt;
+        int noteFont = clampi(fontPx(cfg, 0.022, cfg.chromeScale), 9, 16);
+        int noteY = H - ui.textH(noteFont, Face::BODY) - (int)(H * 0.055f);
+        Uint8 a = (Uint8)(220 * clampd(st.noticeTime, 0.0, 1.0));
+        ui.text(W / 2, noteY, st.notice, noteFont, hex(st.noticeColor, a), Face::BODY, Align::CENTER);
+    }
+    drawKeyHints(ui, cfg, st, W, H);
 }
 
 // Update UI state based on input
-static void updateUI(AppState& st, const InputFrame& in, AppConfig& cfg) {
+static void updateUI(AppState& st, const InputFrame& in, AppConfig& cfg, UI& ui) {
     if (!in.any()) return;
-    if (st.menu.isVisible()) return;
+    if (st.menu.isVisible() || st.view.isVisible()) return;
     if (in.back) {
         if (st.mode == AppState::Mode::RomList) {
+            rememberSelection(st);
             st.mode = AppState::Mode::Systems;
             st.idx = st.sysIdx;
             st.curSysConfig = nullptr;
             st.gridView = false;
-            st.horizontalView = false;
+            st.horizontalView = st.curSysConfig ? st.curSysConfig->horizontalView : true;
             st.scrollY = 0;
             st.gridCol = 0;
             st.gridRow = 0;
-            st.scrollX = 0;
-            st.hSelected = 0;
-            st.zoomedIdx = st.idx;
-            st.zoomFactor = 1.0f;
+            // Re-center the strip (or grid) around the previously selected system.
+            if (st.systemsGrid) {
+                setSystemsGridPos(st, cfg, st.idx);
+            } else {
+                centerSystemsStrip(st, cfg, st.idx);
+            }
+            // The next launcher start should open on the systems screen.
+            saveResume(cfg, st);
+            st.resumeDirty = false;
         }
         return;
     }
-    if (in.gridToggle && st.mode == AppState::Mode::RomList) {
-        // Cycle: list -> grid -> horizontal -> list
-        if (!st.gridView && !st.horizontalView) {
-            // Switch to grid
-            st.gridView = true;
-            st.horizontalView = false;
-            st.scrollY = 0;
-            st.gridCol = 0;
-            st.gridRow = 0;
-            GridGeom g = gridGeom(cfg, st.curSysConfig);
-            st.gridCols = g.cols;
-            int totalRows = (st.roms.size() + g.cols - 1) / g.cols;
-            st.visibleRows = std::min(g.rows, totalRows);
-            if (st.visibleRows < 1) st.visibleRows = 1;
-            st.zoomedIdx = 0;
-            st.zoomFactor = 1.0f;
-        } else if (st.gridView && !st.horizontalView) {
-            // Switch to horizontal
-            st.gridView = false;
-            st.horizontalView = true;
-            st.scrollX = 0;
-            int visibleCount = std::min(horizontalLayout(cfg, st.curSysConfig).tiles, (int)st.roms.size());
-            st.hSelected = (visibleCount - 1) / 2;
-            st.idx = st.hSelected;
-            st.zoomedIdx = st.idx;
-            st.zoomFactor = 1.0f;
-            st.scrollAnimX = 0.0f;
-            st.scrollAnimating = false;
-        } else {
-            // Switch back to list
-            st.horizontalView = false;
-            st.gridView = false;
-            st.scrollX = 0;
-            st.hSelected = 0;
-            st.scrollAnimX = 0.0f;
-            st.scrollAnimating = false;
-            st.zoomedIdx = st.idx;
-            st.zoomFactor = 1.0f;
+    if (in.gridToggle) {
+        // X cycles the views quickly: strip <-> grid on the systems screen,
+        // horizontal -> grid -> list in a rom list. Selecting the View panel
+        // (Select) is where the view type and its element counts are configured.
+        ViewSettings v = effectiveViewSettings(cfg, st, ui);
+        int n = st.mode == AppState::Mode::Systems ? 2 : 3;
+        v.mode = wrapIndex(v.mode + 1, n);
+        applyViewSettings(cfg, st, v);
+        return;
+    }
+    // L1/R1 (or the triggers) jump a whole page through long lists.
+    if (in.pageLeft || in.pageRight) {
+        int dir = in.pageRight ? 1 : -1;
+        if (st.mode == AppState::Mode::Systems) {
+            int total = (int)st.systems.size();
+            if (total <= 0) return;
+            if (st.systemsGrid) {
+                GridGeom g = systemsGridGeom(cfg, viewSettings(st));
+                int totalRows = (total + g.cols - 1) / g.cols;
+                int rows = std::clamp(g.rows, 1, totalRows);
+                st.sysGridScroll = std::clamp(st.sysGridScroll + dir * rows, 0, std::max(0, totalRows - rows));
+                st.sysGridRow = dir > 0 ? rows - 1 : 0;
+                st.idx = std::min((st.sysGridScroll + st.sysGridRow) * g.cols + st.sysGridCol, total - 1);
+            } else {
+                int numTiles = systemsStripTiles(cfg, st);
+                bool cyclic = systemsStripWrap(cfg, st) && total > numTiles;
+                if (cyclic) st.scrollX += dir * numTiles;
+                else st.scrollX = std::clamp(st.scrollX + dir * numTiles, 0, std::max(0, total - numTiles));
+                st.scrollAnimating = true;
+                st.idx = cyclic ? wrapIndex(st.scrollX + st.hSelected, total)
+                                : std::clamp(st.scrollX + st.hSelected, 0, total - 1);
+            }
+        } else if (!st.roms.empty()) {
+            int total = (int)st.roms.size();
+            if (st.gridView) {
+                int cols = st.gridCols;
+                int totalRows = (total + cols - 1) / cols;
+                st.scrollY = std::clamp(st.scrollY + dir, 0, std::max(0, totalRows - 1));
+                st.gridRow = dir > 0 ? st.visibleRows - 1 : 0;
+                st.idx = std::min((st.scrollY + st.gridRow) * cols + st.gridCol, total - 1);
+            } else if (st.horizontalView) {
+                HorizontalLayout hl = horizontalLayout(cfg, st.curSysConfig, viewSettings(st));
+                int visible = std::min(hl.tiles, total);
+                if (horizontalCyclic(hl, total)) st.scrollX += dir * visible;
+                else st.scrollX = std::clamp(st.scrollX + dir * visible, 0, std::max(0, total - visible));
+                st.scrollAnimating = true;
+                st.idx = wrapIndex(st.scrollX + st.hSelected, total);
+            } else {
+                // A page is a screen of list lines, which follows the text size.
+                int page = std::max(1, effectiveViewSettings(cfg, st, ui).lines);
+                st.idx = std::clamp(st.idx + dir * page, 0, total - 1);
+            }
         }
-        if (st.curSysConfig) st.curSysConfig->gridView = st.gridView;
         return;
     }
     if (in.select) {
@@ -1299,41 +4114,137 @@ static void updateUI(AppState& st, const InputFrame& in, AppConfig& cfg) {
             st.curSystem = st.systems[st.idx];
             st.curSysConfig = &cfg.systems.at(st.curSystem);
             st.roms = getRoms(joinPath(st.baseDir, st.curSystem), *st.curSysConfig);
+            st.meta = gameListFor(st.baseDir, st.curSystem);
+            st.covers.meta = &st.meta;
+            st.descFade = 1.0f;
+            st.descKey.clear();
+            st.descText.clear();
+            st.descOldText.clear();
             st.covers.romsDir = st.baseDir;
             st.mode = AppState::Mode::RomList;
             st.sysIdx = st.idx;
-            st.idx = 0;
-            st.gridView = st.curSysConfig->gridView;
-            st.horizontalView = false;
+            // The view the player was last using in this system wins over the
+            // config.ini default; an explicit View-panel choice wins over that.
+            auto vit = st.viewCfg.find(st.curSystem);
+            auto sit = st.selBySystem.find(st.curSystem);
+            int mode = st.curSysConfig->gridView ? 1 : (st.curSysConfig->horizontalView ? 0 : 2);
+            if (sit != st.selBySystem.end() && sit->second.view >= 0) mode = sit->second.view;
+            if (vit != st.viewCfg.end() && vit->second.set) mode = vit->second.mode;
+            st.horizontalView = mode == 0;
+            st.gridView = mode == 1;
             st.scrollX = 0;
+            st.scrollY = 0;
             st.hSelected = 0;
             st.gridCol = 0;
+            st.gridRow = 0;
             st.scrollAnimX = 0.0f;
             st.scrollAnimating = false;
-            if (st.horizontalView) {
-                int visibleCount = std::min(horizontalLayout(cfg, st.curSysConfig).tiles, (int)st.roms.size());
-                st.hSelected = (visibleCount - 1) / 2;
-                st.idx = st.hSelected;
-            }
-            st.zoomedIdx = st.idx;
-            st.zoomFactor = 1.0f;
-            GridGeom g = gridGeom(cfg, st.curSysConfig);
-            st.gridCols = g.cols;
-            int totalRows = (st.roms.size() + g.cols - 1) / g.cols;
-            st.visibleRows = std::min(g.rows, totalRows);
-            if (st.visibleRows < 1) st.visibleRows = 1;
-            st.scrollY = 0;
-            st.gridRow = 0;
-        } else {
-            printf("Selected ROM: %s/%s\n", st.curSystem.c_str(), st.roms[st.idx].c_str());
+            st.tileZoom.clear();
+            // Re-open on the title they left, not at the top of the list.
+            int start = 0;
+            if (sit != st.selBySystem.end() && !st.roms.empty())
+                start = std::clamp(sit->second.idx, 0, (int)st.roms.size() - 1);
+            gotoRomIndex(st, cfg, start);
+            if (getenv("LAUNCHER_DEBUG"))
+                std::fprintf(stderr, "enter %s: %d titles, selection %d\n",
+                             st.curSystem.c_str(), (int)st.roms.size(), st.idx);
+        } else if (!st.roms.empty()) {
+            // A on a rom: the main loop starts the game and waits for it to end.
+            st.playRequested = true;
+            std::printf("play: %s/%s\n", st.curSystem.c_str(), st.roms[st.idx].c_str());
         }
         return;
     }
     // Navigation
     // Handle HOME/END for jumping to first/last
     if (st.mode == AppState::Mode::Systems) {
-        if (in.home && !st.systems.empty()) st.idx = 0;
-        else if (in.end_ && !st.systems.empty()) st.idx = (int)st.systems.size() - 1;
+        int totalItems = (int)st.systems.size();
+        if (totalItems <= 0) return;
+        if (st.systemsGrid) {
+            GridGeom g = systemsGridGeom(cfg, viewSettings(st));
+            int cols = g.cols;
+            int totalRows = (totalItems + cols - 1) / cols;
+            int visibleRows = std::clamp(g.rows, 1, totalRows);
+            if (in.home) {
+                setSystemsGridPos(st, cfg, 0);
+            } else if (in.end_) {
+                setSystemsGridPos(st, cfg, totalItems - 1);
+            } else {
+                if (in.dx > 0.5f) { if (st.sysGridCol < cols - 1) ++st.sysGridCol; }
+                else if (in.dx < -0.5f) { if (st.sysGridCol > 0) --st.sysGridCol; }
+                if (in.dy > 0.5f) {
+                    if (st.sysGridRow < visibleRows - 1) ++st.sysGridRow;
+                    else if (st.sysGridScroll + visibleRows < totalRows) { ++st.sysGridScroll; st.sysGridRow = visibleRows - 1; }
+                } else if (in.dy < -0.5f) {
+                    if (st.sysGridRow > 0) --st.sysGridRow;
+                    else if (st.sysGridScroll > 0) { --st.sysGridScroll; st.sysGridRow = visibleRows - 1; }
+                }
+                st.idx = (st.sysGridScroll + st.sysGridRow) * cols + st.sysGridCol;
+                if (st.idx >= totalItems) st.idx = totalItems - 1;
+            }
+            return;
+        }
+        int numTiles = systemsStripTiles(cfg, st);
+        int maxScroll = std::max(0, totalItems - numTiles);
+        // Same wrap setting as the horizontal rom list: when more systems exist
+        // than slots, the strip cycles so the selection never pins to an edge.
+        bool cyclic = systemsStripWrap(cfg, st) && totalItems > numTiles;
+
+        // Preload the icons for tiles about to slide in (like the rom horizontal
+        // view), so the animation never stalls on a texture load.
+        auto preloadAround = [&](int scroll) {
+            for (int j = scroll - 1; j <= scroll + numTiles; ++j) {
+                int sysIdx = cyclic ? wrapIndex(j, totalItems) : j;
+                if (sysIdx < 0 || sysIdx >= totalItems) continue;
+                st.covers.loadCover(cfg.systems.at(st.systems[sysIdx]), st.systems[sysIdx]);
+            }
+        };
+
+        if (in.home) {
+            // Center the first system in the middle slot.
+            st.hSelected = std::min((numTiles - 1) / 2, totalItems - 1);
+            st.scrollX = cyclic ? -st.hSelected : 0;
+            st.idx = 0;
+            st.scrollAnimX = (float)st.scrollX;
+            st.scrollAnimating = false;
+        } else if (in.end_) {
+            // Center the last system in the middle slot.
+            st.hSelected = std::min(numTiles - 1, totalItems - 1);
+            st.scrollX = cyclic ? totalItems - 1 - st.hSelected : maxScroll;
+            st.idx = totalItems - 1;
+            st.scrollAnimX = (float)st.scrollX;
+            st.scrollAnimating = false;
+        } else {
+            int step = 0;
+            if (in.dx > 0.5f) step = 1;
+            else if (in.dx < -0.5f) step = -1;
+            else if (in.dy > 0.5f) step = 1;
+            else if (in.dy < -0.5f) step = -1;
+            if (step != 0) {
+                if (cyclic) {
+                    // Unbounded scroll; the draw code folds it back into range
+                    // once the animation settles. The selection stays in the
+                    // same visible slot, so it remains centered.
+                    st.scrollX += step;
+                    st.scrollAnimating = true;
+                    preloadAround(st.scrollX);
+                } else {
+                    int newScroll = st.scrollX + step;
+                    if (newScroll >= 0 && newScroll <= maxScroll) {
+                        st.scrollX = newScroll;
+                        st.scrollAnimating = true;
+                        preloadAround(st.scrollX);
+                    } else {
+                        // List fits entirely on screen: wrap the highlight slots.
+                        int slotMax = std::min(numTiles - 1, totalItems - 1);
+                        st.hSelected = wrapIndex(st.hSelected + step, slotMax + 1);
+                    }
+                }
+            }
+            st.idx = cyclic ? wrapIndex(st.scrollX + st.hSelected, totalItems)
+                            : std::clamp(st.scrollX + st.hSelected, 0, totalItems - 1);
+        }
+        return;
     } else if (st.mode == AppState::Mode::RomList) {
         if (in.home && !st.roms.empty()) {
             st.idx = 0;
@@ -1342,7 +4253,7 @@ static void updateUI(AppState& st, const InputFrame& in, AppConfig& cfg) {
             st.gridCol = 0;
             st.scrollX = 0;
             if (st.horizontalView) {
-                int visibleCount = std::min(horizontalLayout(cfg, st.curSysConfig).tiles, (int)st.roms.size());
+                int visibleCount = std::min(horizontalLayout(cfg, st.curSysConfig, viewSettings(st)).tiles, (int)st.roms.size());
                 st.hSelected = (visibleCount - 1) / 2;
             } else {
                 st.hSelected = 0;
@@ -1358,7 +4269,7 @@ static void updateUI(AppState& st, const InputFrame& in, AppConfig& cfg) {
             st.scrollY = st.idx / (colsPerScreen * st.visibleRows);
             // Recalculate horizontal view position from idx with animation
             if (st.horizontalView) {
-                int visibleCount = std::min(horizontalLayout(cfg, st.curSysConfig).tiles, (int)st.roms.size());
+                int visibleCount = std::min(horizontalLayout(cfg, st.curSysConfig, viewSettings(st)).tiles, (int)st.roms.size());
                 st.scrollX = std::max(0, st.idx - (visibleCount - 1));
                 st.hSelected = st.idx - st.scrollX;
                 st.scrollAnimX = (float)st.scrollX;
@@ -1400,15 +4311,11 @@ static void updateUI(AppState& st, const InputFrame& in, AppConfig& cfg) {
         // Calculate idx from grid position
         st.idx = (st.scrollY * colsPerScreen) + (st.gridRow * colsPerScreen) + st.gridCol;
         if (st.idx >= (int)st.roms.size()) st.idx = st.roms.size() - 1;
-        if (st.idx != st.zoomedIdx) {
-            st.zoomedIdx = st.idx;
-            st.zoomFactor = 1.0f;
-        }
     } else if (st.mode == AppState::Mode::RomList && st.horizontalView && st.roms.size() > 0) {
         // Horizontal view navigation. scrollX changes immediately; drawUI animates
         // scrollAnimX toward it, so repeats never wait on the animation.
         int totalItems = (int)st.roms.size();
-        HorizontalLayout hl = horizontalLayout(cfg, st.curSysConfig);
+        HorizontalLayout hl = horizontalLayout(cfg, st.curSysConfig, viewSettings(st));
         int visibleCount = std::min(hl.tiles, totalItems);
         int maxScroll = std::max(0, totalItems - visibleCount);
         bool cyclic = horizontalCyclic(hl, totalItems);
@@ -1420,8 +4327,6 @@ static void updateUI(AppState& st, const InputFrame& in, AppConfig& cfg) {
                 // Scroll the strip (cyclic: unbounded, drawUI folds it back into range)
                 st.scrollX = newScroll;
                 st.scrollAnimating = true;
-                st.zoomedIdx = -1;
-                st.zoomFactor = 1.0f;
                 if (st.curSysConfig) {
                     for (int j = newScroll - 1; j <= newScroll + visibleCount; ++j) {
                         if (!cyclic && (j < 0 || j >= totalItems)) continue;
@@ -1431,13 +4336,9 @@ static void updateUI(AppState& st, const InputFrame& in, AppConfig& cfg) {
             } else if (hl.wrap) {
                 // Whole list fits on screen: move the highlight, wrapping around
                 st.hSelected = wrapIndex(st.hSelected + step, visibleCount);
-                st.zoomedIdx = st.idx;
-                st.zoomFactor = 1.0f;
             } else {
                 // Scroll limit reached: move the highlight on towards the end of the list
                 st.hSelected = std::clamp(st.hSelected + step, 0, visibleCount - 1);
-                st.zoomedIdx = st.idx;
-                st.zoomFactor = 1.0f;
             }
         }
 
@@ -1447,37 +4348,284 @@ static void updateUI(AppState& st, const InputFrame& in, AppConfig& cfg) {
         st.hSelected = std::clamp(st.hSelected, 0, visibleCount - 1);
 
         st.idx = wrapIndex(st.scrollX + st.hSelected, totalItems);
-        if (st.idx != st.zoomedIdx) {
-            st.zoomedIdx = st.idx;
-            st.zoomFactor = 1.0f;
-        }
     } else {
-        // List navigation
+        // List navigation (RomList, plain list view)
         if (in.dy < -0.5f) {
             if (st.idx > 0) --st.idx;
         } else if (in.dy > 0.5f) {
-            if (st.mode == AppState::Mode::Systems && st.idx+1 < (int)st.systems.size()) ++st.idx;
-            else if (st.mode == AppState::Mode::RomList && st.idx+1 < (int)st.roms.size()) ++st.idx;
-        }
-        if (st.idx != st.zoomedIdx) {
-            st.zoomedIdx = st.idx;
-            st.zoomFactor = 1.0f;
+            if (st.mode == AppState::Mode::RomList && st.idx+1 < (int)st.roms.size()) ++st.idx;
         }
     }
 }
 
 // =================================================================== main
 
+// The emulator needs the RAM more than the front end does: the board has 121 MB
+// and the heavier cores run right up to it, with a resident front end being what
+// tips them into the OOM killer. Everything the launcher caches is rebuildable,
+// so it is dropped before the fork and read back when the game is over.
+static void releaseViewMemory(AppState& st) {
+    st.covers.dispose();
+    st.backgrounds.dispose();
+    std::unordered_map<std::string, RomMeta>().swap(st.meta);
+    std::vector<std::string>().swap(st.roms);
+    std::unordered_map<int, float>().swap(st.tileZoom);
+    st.descText.clear();
+    st.descOldText.clear();
+    st.titleText.clear();
+    st.titleOldText.clear();
+    malloc_trim(0);
+}
+
+static void reloadViewMemory(AppState& st, const AppConfig& cfg) {
+    if (st.mode != AppState::Mode::RomList || st.curSysConfig == nullptr) return;
+    st.roms = getRoms(joinPath(st.baseDir, st.curSystem), *st.curSysConfig);
+    st.meta = gameListFor(st.baseDir, st.curSystem);
+    st.covers.meta = &st.meta;
+    st.covers.romsDir = st.baseDir;
+}
+
 int main(int argc, char** argv) {
-    (void)argc;
-    (void)argv;
+    // Optional: --snapshot <file.bmp> renders a few frames then writes the final
+    // frame to a BMP and exits (useful for headless UI checks / screenshots).
+    std::string snapshotPath;
+    int snapshotFrame = 60;  // --snapshot-frame N: capture at frame N (default 60)
+    int autoNav = 0;  // --autonav N: inject N right-presses (headless nav testing)
+    int autoNavV = 0; // --autonav-v N: inject N down-presses
+    bool gridStart = false; // --grid: start the systems view in grid mode
+    int gridToggles = 0;    // --toggle-grid N: inject N G-presses
+    int autoPage = 0;       // --autopage N: inject N R1/L1 presses (negative = page left)
+    int selectFrame = 0;    // --select-frame N: inject a select press at frame N
+    std::vector<int> menuFrames;  // --menu-frame N[,N...]: inject Start presses at those frames
+    std::vector<int> viewFrames;  // --view-frame N[,N...]: inject Select presses (View panel)
+    struct Inject { int frame; std::string key; };
+    std::vector<Inject> injects;  // --script "F:key,F:key,...": inject a press at frame F
+    // "20,40" -> {20, 40}: frame lists for the headless test hooks.
+    auto parseFrames = [](const std::string& spec) {
+        std::vector<int> out;
+        size_t pos = 0;
+        while (pos < spec.size()) {
+            size_t next = spec.find(',', pos);
+            int f = std::atoi(spec.substr(pos, next - pos).c_str());
+            if (f > 0) out.push_back(f);
+            if (next == std::string::npos) break;
+            pos = next + 1;
+        }
+        return out;
+    };
+    int cliBattery = -1;    // --battery N: force the header battery percentage
+    int cliWifi = -1;       // --wifi 0/1: force the header Wi-Fi indicator
+    bool noStatus = false;  // --no-status: hide the status cluster
+    bool noHints = false;   // --no-hints: hide the bottom controller hint bar
+    bool noDescriptions = false;  // --no-descriptions: hide the rom description block
+    std::string cliStripLabels;   // --strip-labels all|selected: horizontal strip labels
+    double cliFadeRate = 0.0;     // --fade-rate X: crossfade speed of caption/description
+    double cliDescDelay = -1.0;   // --desc-delay X: seconds before the description fades in
+    bool noDescScroll = false;    // --no-desc-scroll: long descriptions stay cut off
+    double cliScrollSpeed = -1.0; // --desc-scroll-speed X: px/s of the scroll-up loop
+    double cliScrollHold = -1.0;  // --desc-scroll-hold X: seconds held at each end
+    int cliVolume = -1;       // --volume N: global mixer level for this run (0..100)
+    bool noLaunch = false;  // --no-launch: print the command instead of starting the game
+    bool noDaemon = false;  // --no-daemon: exec emulatorlauncher instead of asking configgend
+    double cliFontScale = 0.0;  // --font-scale X: base text scale for this run
+    double cliTitle = 0.0;      // --title-scale X: rom labels, descriptions, metadata
+    double cliChrome = 0.0;     // --chrome-scale X: header, clock, hint bar
+    double cliMenu = 0.0;       // --menu-scale X: menu and view card
+    std::string startSystem; // --system <name>: jump straight into that system
+    std::string cliArt;      // --art <kind>: prefer that art kind (title, snap, box, marquee, ...)
+    std::string cliBg;       // --background <name>: use this backdrop for the whole run
+    std::string cliCore;     // --core <name>: run the system with that libretro core
+    std::string baseArg;    // --base <dir>: app directory (config.ini, theme.ini, assets/)
+    for (int i = 1; i < argc; i++) {
+        if (std::string(argv[i]) == "--grid") { gridStart = true; continue; }
+        if (std::string(argv[i]) == "--no-status") { noStatus = true; continue; }
+        if (std::string(argv[i]) == "--no-hints") { noHints = true; continue; }
+        if (std::string(argv[i]) == "--no-descriptions") { noDescriptions = true; continue; }
+        if (std::string(argv[i]) == "--no-launch") { noLaunch = true; continue; }
+        if (std::string(argv[i]) == "--no-daemon") { noDaemon = true; continue; }
+        if (std::string(argv[i]) == "--font-scale") { cliFontScale = std::atof(argv[i + 1]); continue; }
+        if (std::string(argv[i]) == "--title-scale") { cliTitle = std::atof(argv[i + 1]); continue; }
+        if (std::string(argv[i]) == "--chrome-scale") { cliChrome = std::atof(argv[i + 1]); continue; }
+        if (std::string(argv[i]) == "--menu-scale") { cliMenu = std::atof(argv[i + 1]); continue; }
+        if (std::string(argv[i]) == "--fade-rate") { cliFadeRate = std::atof(argv[i + 1]); continue; }
+        if (std::string(argv[i]) == "--desc-delay") { cliDescDelay = std::atof(argv[i + 1]); continue; }
+        if (std::string(argv[i]) == "--no-desc-scroll") { noDescScroll = true; continue; }
+        if (std::string(argv[i]) == "--desc-scroll-speed") { cliScrollSpeed = std::atof(argv[i + 1]); continue; }
+        if (std::string(argv[i]) == "--desc-scroll-hold") { cliScrollHold = std::atof(argv[i + 1]); continue; }
+        if (std::string(argv[i]) == "--volume") { cliVolume = std::atoi(argv[i + 1]); continue; }
+        if (std::string(argv[i]) == "--system") { startSystem = argv[i + 1]; continue; }
+        if (std::string(argv[i]) == "--art") { cliArt = argv[i + 1]; continue; }
+        if (std::string(argv[i]) == "--background") { cliBg = argv[i + 1]; continue; }
+        if (std::string(argv[i]) == "--core") { cliCore = argv[i + 1]; continue; }
+        if (i + 1 >= argc) continue;
+        if (std::string(argv[i]) == "--strip-labels") cliStripLabels = lower(trim(argv[i + 1]));
+        else if (std::string(argv[i]) == "--base") baseArg = argv[i + 1];
+        else if (std::string(argv[i]) == "--snapshot") snapshotPath = argv[i + 1];
+        else if (std::string(argv[i]) == "--autonav") autoNav = std::atoi(argv[i + 1]);
+        else if (std::string(argv[i]) == "--autonav-v") autoNavV = std::atoi(argv[i + 1]);
+        else if (std::string(argv[i]) == "--snapshot-frame") snapshotFrame = std::atoi(argv[i + 1]);
+        else if (std::string(argv[i]) == "--toggle-grid") gridToggles = std::atoi(argv[i + 1]);
+        else if (std::string(argv[i]) == "--autopage") autoPage = std::atoi(argv[i + 1]);
+        else if (std::string(argv[i]) == "--menu-frame") {
+            // Accept a comma separated list so the slide in and out can both be
+            // captured in one run: --menu-frame 20,40.
+            menuFrames = parseFrames(argv[i + 1]);
+        }
+        else if (std::string(argv[i]) == "--view-frame")
+            viewFrames = parseFrames(argv[i + 1]);
+        else if (std::string(argv[i]) == "--select-frame") selectFrame = std::atoi(argv[i + 1]);
+        else if (std::string(argv[i]) == "--script") {
+            // --script "20:menu,25:down,30:select" injects presses at given
+            // frames so menu/sub-menu flows can be driven headlessly.
+            std::string spec = argv[i + 1];
+            size_t pos = 0;
+            while (pos < spec.size()) {
+                size_t next = spec.find(',', pos);
+                std::string item = spec.substr(pos, next - pos);
+                size_t colon = item.find(':');
+                if (colon != std::string::npos)
+                    injects.push_back({std::atoi(item.substr(0, colon).c_str()),
+                                       trim(item.substr(colon + 1))});
+                if (next == std::string::npos) break;
+                pos = next + 1;
+            }
+        }
+        else if (std::string(argv[i]) == "--battery") cliBattery = std::atoi(argv[i + 1]);
+        else if (std::string(argv[i]) == "--wifi") cliWifi = clampi(std::atoi(argv[i + 1]), 0, 1);
+    }
+
+    // Read the configuration before opening the window: the logical resolution
+    // and the window scale both come from config.ini.
+    std::string baseDir = resolveBaseDir(baseArg);
+    AppConfig cfg;
+    parseSettings(baseDir, cfg);
+    parseDisplay(baseDir, cfg);
+    // Command line wins over config.ini for the status widgets (test hooks).
+    if (cliBattery >= 0) cfg.statusBattery = cliBattery;
+    if (cliWifi >= 0) cfg.statusWifi = cliWifi;
+    if (noStatus) cfg.statusVisible = false;
+    if (noHints) cfg.showHints = false;
+    if (noDescriptions) cfg.showDescriptions = false;
+    // Command line wins over config.ini for the strip label mode too.
+    if (cliStripLabels == "selected" || cliStripLabels == "current" || cliStripLabels == "one")
+        cfg.stripLabelsSelectedOnly = true;
+    else if (cliStripLabels == "all") cfg.stripLabelsSelectedOnly = false;
+    if (cliFadeRate > 0.0) cfg.fadeRate = (float)cliFadeRate;
+    if (cliDescDelay >= 0.0) cfg.descDelay = (float)cliDescDelay;
+    if (noDescScroll) cfg.descScroll = false;
+    if (cliScrollSpeed > 0.0) cfg.descScrollSpeed = (float)cliScrollSpeed;
+    if (cliScrollHold >= 0.0) cfg.descScrollHold = (float)cliScrollHold;
+    if (noLaunch) cfg.launch.dryRun = true;
+    if (noDaemon) cfg.launch.useDaemon = false;
+    auto applyScale = [&](double cli, float& current) {
+        if (cli <= 0.0) return;
+        double v = cli;
+        if (v > 3.0) v /= 100.0;   // "110" read as a percentage
+        current = (float)clampd(v, 0.6, 2.0);
+    };
+    if (cliFontScale > 0.0) {
+        applyScale(cliFontScale, cfg.titleScale);
+        applyScale(cliFontScale, cfg.chromeScale);
+        applyScale(cliFontScale, cfg.menuScale);
+    }
+    applyScale(cliTitle, cfg.titleScale);
+    applyScale(cliChrome, cfg.chromeScale);
+    applyScale(cliMenu, cfg.menuScale);
+    // Mixer: config.ini seeds the level, volume.ini from an earlier session wins,
+    // --volume overrides for this run.
+    initVolume(cfg);
+    if (cliVolume >= 0) setVolume(cfg, cliVolume, cfg.volumeMuted);
+    cfg.systems = loadSystemConfig(baseDir + "config.ini", cfg.defaultCoverDir, cfg.defaultArtOrder);
+    loadCoreOverrides(cfg, cfg.systems);
+    if (!cliCore.empty()) {
+        // --core <name>: force the core for this run. With --system it applies to
+        // that system; otherwise to every system that lists the core.
+        if (!startSystem.empty()) {
+            auto it = cfg.systems.find(startSystem);
+            if (it != cfg.systems.end()) {
+                bool known = false;
+                for (const auto& c : it->second.cores) if (c.core == cliCore) { known = true; break; }
+                if (!known) {
+                    CoreChoice c;
+                    c.core = cliCore;
+                    c.label = coreDisplayName(cliCore);
+                    it->second.cores.push_back(c);
+                }
+                it->second.core = cliCore;
+            }
+        } else {
+            for (auto& kv : cfg.systems) {
+                for (const auto& c : kv.second.cores)
+                    if (c.core == cliCore) { kv.second.core = cliCore; break; }
+            }
+        }
+    }
+    if (!cliBg.empty()) {
+        // --background <name>: draw this backdrop (backgrounds/<name>.png) on the
+        // systems screen and on every system that has no backdrop of its own.
+        cfg.defaultBackground = cliBg;
+        cfg.systemsBackground = cliBg;
+    }
+    if (!cliArt.empty()) {
+        // --art <kind>: put the requested kind first for every system, keeping the
+        // rest of the order as fallback for roms that have no art of that kind.
+        std::vector<std::string> order{cliArt};
+        for (const auto& k : artKinds())
+            if (k.first != cliArt) order.push_back(k.first);
+        cfg.defaultArtOrder = order;
+        for (auto& kv : cfg.systems) kv.second.artOrder = order;
+    }
+    parseTheme(baseDir, cfg);
+    if (cfg.systems.empty()) {
+        fprintf(stderr, "no systems defined in %sconfig.ini\n", baseDir.c_str());
+        return 1;
+    }
+
+    // knulli's configgen exports the controller mapping for generic SDL ports;
+    // use it before SDL opens the pads so the launcher sees the same buttons as
+    // the rest of the system.
+    applyKnulliControllerConfig();
 
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER) != 0) {
         std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
         return 1;
     }
 
-    AppConfig cfg;
+    // No [display] in config.ini: use the panel's own mode so the UI fills the
+    // screen instead of being letterboxed.
+    if (!cfg.displayFromConfig) {
+        SDL_DisplayMode dm;
+        if (SDL_GetDisplayMode(0, 0, &dm) == 0 && dm.w > 0 && dm.h > 0) {
+            cfg.logicalW = dm.w;
+            cfg.logicalH = dm.h;
+        }
+    }
+
+    // theme.ini coordinates are authored for its canvas size; stretch them to the
+    // logical resolution so the layout fills the panel (and wider panels get more
+    // tiles, see autoTileCount / the auto grid rules).
+    {
+        float sx = (float)cfg.logicalW / cfg.themeLayout.canvasW;
+        float sy = (float)cfg.logicalH / cfg.themeLayout.canvasH;
+        scaleThemeLayout(cfg.themeLayout, (float)cfg.logicalW, (float)cfg.logicalH);
+        for (auto& kv : cfg.systemThemeLayouts) scaleSystemLayout(kv.second, sx, sy);
+    }
+
+    // LAUNCHER_DEBUG=1: show how the theme areas landed on this panel, which is
+    // what you need when tuning the margins for a device.
+    if (getenv("LAUNCHER_DEBUG")) {
+        auto dump = [](const char* name, const LayoutRect& r) {
+            std::printf("  %-9s x=%d y=%d w=%d h=%d\n", name, (int)r.x, (int)r.y, (int)r.w, (int)r.h);
+        };
+        std::printf("layout on %dx%d (canvas %.0fx%.0f):\n",
+                    cfg.logicalW, cfg.logicalH, cfg.themeLayout.canvasW, cfg.themeLayout.canvasH);
+        dump("list", cfg.themeLayout.listArea);
+        dump("cover", cfg.themeLayout.coverArea);
+        dump("info", cfg.themeLayout.infoArea);
+        dump("grid", cfg.themeLayout.gridArea);
+        dump("sysgrid", cfg.themeLayout.sysGridArea);
+        dump("hlist", cfg.themeLayout.horizontalArea);
+    }
 
     SDL_Window* win = SDL_CreateWindow(
         "emulation launcher", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
@@ -1502,43 +4650,100 @@ int main(int argc, char** argv) {
     SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
 
     GamepadState pad;
-    adoptFirstGamepad(pad);
+    debugInputDevices();
+    adoptFirstGamepad(pad, cfg);
 
     Scene scene;
     AppState appState;
-    char* base = SDL_GetBasePath();
-    std::string exeDir = base;
-    SDL_free(base);
-    if (!exeDir.empty() && exeDir.back() == '/') exeDir.pop_back();
-    std::string baseDir = exeDir + "/../";
-    cfg.systems = loadSystemConfig(baseDir + "config.ini", cfg.defaultCoverDir);
-    parseDisplay(baseDir, cfg);
-    parseRomsDir(baseDir, cfg);
-    if (cfg.systems.empty()) {
-        fprintf(stderr, "no systems defined in config.ini\n");
-        SDL_DestroyRenderer(ren);
-        SDL_DestroyWindow(win);
-        SDL_Quit();
-        return 1;
-    }
     appState.baseDir = cfg.romsDir;
-    appState.covers.setRenderer(ren);
     appState.backgrounds.setRenderer(ren);
     appState.backgrounds.dir = cfg.backgroundDir;
+    appState.covers.setRenderer(ren);
+    appState.covers.backgroundsDir = appState.backgrounds.dir;
+    appState.covers.romsDir = cfg.romsDir;
+    // systemArtDir may list several roots, comma separated; they are tried in
+    // order and relative paths are resolved against the app directory.
+    {
+        std::string remaining = cfg.systemArtDir;
+        while (true) {
+            size_t comma = remaining.find(',');
+            std::string part = trim(remaining.substr(0, comma));
+            if (!part.empty()) {
+                if (part[0] != '/') part = joinPath(baseDir, part);
+                appState.covers.systemArtDirs.push_back(part);
+            }
+            if (comma == std::string::npos) break;
+            remaining = remaining.substr(comma + 1);
+        }
+    }
     appState.systems = getSystems(cfg.romsDir, cfg.systems);
+    loadResume(cfg, appState);
+    // Start where the previous session left off: the system the strip was on, or
+    // the rom list it was in when a game was last started.
+    int startIdx = appState.systems.empty()
+                       ? 0
+                       : std::clamp(appState.resumeSysIdx, 0, (int)appState.systems.size() - 1);
+    // Start with the first system selected in the center slot of the strip, like
+    // the rom horizontal view: the selection stays centered while the strip
+    // slides. With wrap enabled the strip is cyclic.
+    if (!appState.systems.empty()) {
+        appState.idx = startIdx;
+        centerSystemsStrip(appState, cfg, startIdx);
+    }
+    if ((gridStart || cfg.systemsGridStart || appState.resumeSysGrid) && !appState.systems.empty()) {
+        appState.systemsGrid = true;
+        setSystemsGridPos(appState, cfg, startIdx);
+    }
+    // --system <name>: headless shortcut into a system's rom view, so one view can
+    // be snapshotted without walking the strip first.
+    if (!startSystem.empty()) {
+        for (size_t i = 0; i < appState.systems.size(); i++) {
+            if (ciEq(appState.systems[i], startSystem)) {
+                appState.idx = (int)i;
+                injects.push_back({2, "select"});
+                break;
+            }
+        }
+    } else if (appState.resumeInRoms) {
+        for (size_t i = 0; i < appState.systems.size(); i++) {
+            if (ciEq(appState.systems[i], appState.resumeSystem)) {
+                appState.idx = (int)i;
+                injects.push_back({2, "select"});
+                if (getenv("LAUNCHER_DEBUG"))
+                    std::fprintf(stderr, "resume: reopening %s\n", appState.resumeSystem.c_str());
+                break;
+            }
+        }
+    }
 
     UI ui;
-    ui.init(ren, "assets");
+    ui.init(ren, baseDir);
+    appState.menu.loadMenus(baseDir);
+
+    // The menu card is the editable copy of these settings.
+    appState.menu.setUiSettings(cfg.titleScale, cfg.chromeScale, cfg.menuScale,
+                                cfg.showHints, cfg.statusVisible, cfg.highlightColor,
+                                cfg.showDescriptions, cfg.stripLabelsSelectedOnly);
+    appState.menu.setSoundSettings(cfg.volume, cfg.volumeMuted);
+    appState.view.setScale(cfg.menuScale);
+    appState.view.setHighlightColor(cfg.highlightColor);
 
     bool running = true;
+    int frameCount = 0;
+    int lastResumeFrame = 0;
+    int navSent = 0, navSentV = 0, togglesSent = 0, pagesSent = 0;
     Uint64 tPrev = SDL_GetPerformanceCounter();
     const double freq = (double)SDL_GetPerformanceFrequency();
     AppState::Mode prevMode = appState.mode;
 
     while (running) {
         Uint64 tNow = SDL_GetPerformanceCounter();
-        double dt = std::min(1.0 / 30.0, (double)(tNow - tPrev) / freq);
+        // Use the real frame time, clamped only to protect the easing math after
+        // a stall. The old 1/30 cap made animations run slower than wall-clock
+        // time on handhelds rendering at 20-30 fps.
+        double dt = std::min(1.0 / 15.0, std::max(1e-4, (double)(tNow - tPrev) / freq));
         tPrev = tNow;
+        ++frameCount;
 
         SDL_Event e;
         InputFrame keyIn;
@@ -1548,26 +4753,10 @@ int main(int argc, char** argv) {
                 running = false;
                 break;
             case SDL_KEYDOWN:
-                if (appState.menu.isVisible()) {
-                    if (e.key.keysym.sym == SDLK_ESCAPE) {
-                        if (appState.menu.showPowerMenu()) {
-                            appState.menu.clearPowerMenu();
-                        } else {
-                            appState.menu.toggle();
-                        }
-                    } else if (e.key.keysym.sym == SDLK_m) appState.menu.toggle();
-                    else {
-                        int key = 0; // default: up
-                        if (e.key.keysym.sym == SDLK_UP) key = 0;
-                        else if (e.key.keysym.sym == SDLK_DOWN) key = 1;
-                        else if (e.key.keysym.sym == SDLK_RETURN || e.key.keysym.sym == SDLK_KP_ENTER || e.key.keysym.sym == SDLK_SPACE) key = 2;
-                        else break;
-                        appState.menu.handleInput(key);
-                    }
-                    break;
-                }
-                if (e.key.keysym.sym == SDLK_ESCAPE) running = false;
-                else if (e.key.keysym.sym == SDLK_m) appState.menu.toggle();
+                // The menu is driven by the same input frame as the rest of the UI
+                // (keyboard or controller), so keys are only collected here.
+                if (e.key.keysym.sym == SDLK_m) appState.menu.toggle();
+                else if (e.key.keysym.sym == SDLK_ESCAPE && !appState.menu.isVisible()) running = false;
                 else processKeydown(e.key.keysym.sym, keyIn, dt);
                 break;
             case SDL_KEYUP: {
@@ -1582,23 +4771,21 @@ int main(int argc, char** argv) {
                 bool isHome = (sym == SDLK_HOME);
                 bool isEnd = (sym == SDLK_END);
                 bool isGridToggle = (sym == SDLK_g);
+                bool isViewKey = (sym == SDLK_v);
                 if (isSelect) { btnHeld[selIdx] = false; btnHoldTime[selIdx] = 0; }
                 if (isBack) { btnHeld[backIdx] = false; btnHoldTime[backIdx] = 0; }
                 if (isHome) { btnHeld[homeIdx] = false; btnHoldTime[homeIdx] = 0; }
                 if (isEnd) { btnHeld[endIdx] = false; btnHoldTime[endIdx] = 0; }
                 if (isGridToggle) { gridGPressed = false; gridGHoldTime = 0; }
+                if (isViewKey) { viewVPressed = false; viewVHoldTime = 0; }
                 break;
             }
             case SDL_CONTROLLERDEVICEADDED:
                 pad.close();
-                pad.pad = SDL_GameControllerOpen(e.cdevice.which);
-                if (pad.pad) std::printf("gamepad: %s\n", SDL_GameControllerName(pad.pad));
+                adoptGamepad(pad, e.cdevice.which, cfg);
                 break;
             case SDL_CONTROLLERDEVICEREMOVED:
                 pad.close();
-                break;
-            case SDL_CONTROLLERBUTTONDOWN:
-                if (e.cbutton.button == SDL_CONTROLLER_BUTTON_START) running = false;
                 break;
             default:
                 break;
@@ -1612,9 +4799,156 @@ int main(int argc, char** argv) {
         kb.home = kb.home || keyIn.home;
         kb.end_ = kb.end_ || keyIn.end_;
         kb.gridToggle = kb.gridToggle || keyIn.gridToggle;
-        InputFrame in = combine(kb, readGamepad(pad.pad));
+        InputFrame in = combine(kb, readGamepad(pad, dt));
+        if (appState.resumeGrace > 0.0) {
+            // Just back from an emulator: a button still held from the game is not
+            // a launcher command.
+            appState.resumeGrace -= dt;
+            in = InputFrame();
+        }
+        // Synthetic navigation for headless snapshot checks: inject one
+        // press every 15 frames, up to --autonav N times (negative N = left).
+        if (autoNav != 0 && navSent < std::abs(autoNav) && frameCount % 15 == 5) {
+            in.dx = autoNav > 0 ? 1.0f : -1.0f;
+            ++navSent;
+        }
+        if (autoNavV != 0 && navSentV < std::abs(autoNavV) && frameCount % 15 == 5) {
+            in.dy = autoNavV > 0 ? 1.0f : -1.0f;
+            ++navSentV;
+        }
+        if (gridToggles != 0 && togglesSent < std::abs(gridToggles) && frameCount % 15 == 5) {
+            in.gridToggle = true;
+            ++togglesSent;
+        }
+        if (autoPage != 0 && pagesSent < std::abs(autoPage) && frameCount % 15 == 5) {
+            if (autoPage > 0) in.pageRight = true;
+            else in.pageLeft = true;
+            ++pagesSent;
+        }
+        // --select-frame N: open the selected system's rom list at frame N.
+        if (selectFrame != 0 && frameCount == selectFrame) {
+            in.select = true;
+        }
+        // --menu-frame N: inject a Start press at frame N (headless menu checks).
+        for (int mf : menuFrames) {
+            if (frameCount == mf) in.menu = true;
+        }
+        // --view-frame N: inject a Select press (opens/closes the View panel).
+        for (int vf : viewFrames) {
+            if (frameCount == vf) in.viewMenu = true;
+        }
+        // --script "F:key,...": inject a press at frame F. Keys: menu, view,
+        // select, back, up, down, left, right.
+        for (const auto& inj : injects) {
+            if (frameCount != inj.frame) continue;
+            if (inj.key == "menu") in.menu = true;
+            else if (inj.key == "view") in.viewMenu = true;
+            else if (inj.key == "select") in.select = true;
+            else if (inj.key == "back") in.back = true;
+            else if (inj.key == "up") in.dy = -1.0f;
+            else if (inj.key == "down") in.dy = 1.0f;
+            else if (inj.key == "left") in.dx = -1.0f;
+            else if (inj.key == "right") in.dx = 1.0f;
+            else if (inj.key == "volu") in.volUp = true;
+            else if (inj.key == "voldown") in.volDown = true;
+        }
+        // select + d-pad up/down is the global volume shortcut. It is handled
+        // before the menu and the view panel so it works from every screen, and
+        // readGamepad already swallowed the d-pad press for this frame.
+        if (in.volUp || in.volDown) {
+            int v = clampi(cfg.volume + (in.volUp ? 5 : -5), 0, 100);
+            if (v != cfg.volume || cfg.volumeMuted) {
+                setVolume(cfg, v, false);
+                appState.menu.setSoundSettings(cfg.volume, cfg.volumeMuted);
+                appState.notice = "VOLUME " + std::to_string(cfg.volume) + "%";
+                appState.noticeColor = (int)cfg.highlightColor;
+                appState.noticeTime = 1.6f;
+            }
+        }
+        // Menu: Start (or m) toggles it. The d-pad navigates, A opens a sub-menu
+        // or changes a field, < / > adjust values, B steps back (card first, then
+        // the menu).
+        if (in.menu) {
+            appState.view.close();      // only one panel at a time
+            appState.menu.toggle();
+            if (getenv("LAUNCHER_DEBUG"))
+                std::fprintf(stderr, "menu %s\n", appState.menu.isVisible() ? "open" : "close");
+        }
+        if (appState.menu.isVisible()) {
+            if (in.back) {
+                appState.menu.back();
+            } else if (in.dy < -0.5f) {
+                appState.menu.handleInput(0);
+            } else if (in.dy > 0.5f) {
+                appState.menu.handleInput(1);
+            } else if (in.select) {
+                appState.menu.handleInput(2);
+            } else if (in.dx < -0.5f) {
+                appState.menu.handleInput(3);
+            } else if (in.dx > 0.5f) {
+                appState.menu.handleInput(4);
+            }
+            if (appState.menu.quitRequested()) running = false;
+            in = InputFrame();  // the menu consumed this frame's input
+        }
+        // The USER INTERFACE card holds the real values, so copy them back before
+        // anything is drawn: the scales affect the frame being built right now.
+        if (cfg.titleScale != appState.menu.uiTitleScale()) cfg.titleScale = appState.menu.uiTitleScale();
+        if (cfg.chromeScale != appState.menu.uiChromeScale()) cfg.chromeScale = appState.menu.uiChromeScale();
+        if (cfg.menuScale != appState.menu.uiMenuScale()) {
+            cfg.menuScale = appState.menu.uiMenuScale();
+            appState.view.setScale(cfg.menuScale);
+        }
+        if (cfg.showHints != appState.menu.uiHintsOn()) cfg.showHints = appState.menu.uiHintsOn();
+        if (cfg.statusVisible != appState.menu.uiStatusOn()) cfg.statusVisible = appState.menu.uiStatusOn();
+        if (cfg.showDescriptions != appState.menu.uiDescriptionsOn())
+            cfg.showDescriptions = appState.menu.uiDescriptionsOn();
+        if (cfg.stripLabelsSelectedOnly != appState.menu.uiStripLabelsSelected())
+            cfg.stripLabelsSelectedOnly = appState.menu.uiStripLabelsSelected();
+        if (cfg.highlightColor != appState.menu.uiHighlightColor())
+            cfg.highlightColor = appState.menu.uiHighlightColor();
+        if (cfg.volume != appState.menu.soundVolume() || cfg.volumeMuted != appState.menu.soundMuted())
+            setVolume(cfg, appState.menu.soundVolume(), appState.menu.soundMuted());
+        appState.view.setHighlightColor(cfg.highlightColor);
+        // View panel (Select): the d-pad walks the rows, A changes the view type,
+        // < / > change the number of elements, B closes it. Every change is applied
+        // immediately, so the tiles behind the panel resize while it is open.
+        if (in.viewMenu) {
+            ViewMenu::Screen scr = appState.mode == AppState::Mode::Systems
+                                       ? ViewMenu::Screen::Systems
+                                       : ViewMenu::Screen::Roms;
+            appState.view.toggle(effectiveViewSettings(cfg, appState, ui), scr);
+            if (getenv("LAUNCHER_DEBUG"))
+                std::fprintf(stderr, "view panel %s\n", appState.view.isVisible() ? "open" : "close");
+        }
+        if (appState.view.isVisible()) {
+            bool changed = false;
+            if (in.back) {
+                appState.view.close();
+            } else if (in.dy < -0.5f) {
+                changed = appState.view.handleInput(0);
+            } else if (in.dy > 0.5f) {
+                changed = appState.view.handleInput(1);
+            } else if (in.select) {
+                changed = appState.view.handleInput(2);
+            } else if (in.dx < -0.5f) {
+                changed = appState.view.handleInput(3);
+            } else if (in.dx > 0.5f) {
+                changed = appState.view.handleInput(4);
+            }
+            if (changed) applyViewSettings(cfg, appState, appState.view.settings());
+            in = InputFrame();  // the panel consumed this frame's input
+        }
         updateScene(scene, in, dt);
-        updateUI(appState, in, cfg);
+        updateUI(appState, in, cfg, ui);
+        rememberSelection(appState);
+        // resume.ini is rewritten at most every second or two while navigating,
+        // so the card is not hammered by every d-pad press.
+        if (appState.resumeDirty && frameCount - lastResumeFrame > 90) {
+            saveResume(cfg, appState);
+            appState.resumeDirty = false;
+            lastResumeFrame = frameCount;
+        }
         if (appState.mode != prevMode) {
             scene.x = scene.tx = 320;
             scene.y = scene.ty = 240;
@@ -1627,12 +4961,93 @@ int main(int argc, char** argv) {
         }
 
         // Render
+        refreshStatus(appState.status, cfg);
+        appState.menu.update(dt);
+        appState.view.update(dt);
         SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
         SDL_RenderClear(ren);
         drawScene(ren, cfg, scene, in);
         drawUI(cfg, appState, ui, dt, cfg.baseDir);
-        appState.menu.render(ui);
+        appState.view.render(ui, cfg.logicalW, cfg.logicalH);
+        appState.menu.render(ui, cfg.logicalW, cfg.logicalH);
+        bool starting = appState.playRequested && !appState.roms.empty();
+        if (starting) drawLaunchPanel(ui, cfg, buildGameInfo(cfg, appState));
         SDL_RenderPresent(ren);
+
+        // A on a rom: the frame above is on screen, and the launcher blocks in
+        // launchGame() until the emulator finishes. When it comes back the view is
+        // put on the title that was started.
+        if (starting) {
+            appState.playRequested = false;
+            GameInfo gi = buildGameInfo(cfg, appState);
+            int launchIdx = appState.idx;
+            // Record the title before the emulator starts: if the launcher dies or
+            // is restarted while a game runs, resume.ini brings it back here.
+            saveResume(cfg, appState);
+            appState.resumeDirty = false;
+            if (getenv("LAUNCHER_DEBUG"))
+                std::fprintf(stderr, "launch: %s\n", launchCommandLine(cfg.launch, gi, padInfo(pad)).c_str());
+            Uint64 tLaunch = SDL_GetPerformanceCounter();
+            releaseViewMemory(appState);
+            // The launcher's loop is blocked while the emulator runs, so a small
+            // listener keeps the pad reachable: select + d-pad up/down still moves
+            // the mixer level, and the OSS driver reads the new volume.ini as the
+            // game writes its next audio block.
+            std::atomic<bool> padStop{false};
+            std::thread padVol(padVolumeLoop, std::ref(pad), std::ref(cfg), std::ref(padStop));
+            int code = launchGame(cfg.launch, gi, padInfo(pad));
+            padStop.store(true);
+            if (padVol.joinable()) padVol.join();
+            double secs = (double)(SDL_GetPerformanceCounter() - tLaunch) / freq;
+            std::printf("launch %s/%s -> %d (%.2f s)\n", gi.system.c_str(), gi.name.c_str(), code, secs);
+            appState.lastLaunchCode = code;
+            if (code != 0) {
+                appState.notice = gi.name + " did not start (code " + std::to_string(code) + ")";
+                appState.noticeTime = 4.0f;
+            }
+            // Back from the emulator: land on the title that was played, centered.
+            if (appState.mode == AppState::Mode::RomList) {
+                reloadViewMemory(appState, cfg);
+                gotoRomIndex(appState, cfg, launchIdx);
+                rememberSelection(appState);
+            }
+            if (getenv("LAUNCHER_DEBUG"))
+                std::fprintf(stderr, "resume: %s idx=%d\n", appState.curSystem.c_str(), appState.idx);
+            // The pad was feeding the emulator; drop everything SDL queued while it
+            // ran so the view does not jump on the first frame back, and ignore the
+            // pad for a moment in case a button is still held as RetroArch exits.
+            SDL_FlushEvents(SDL_JOYAXISMOTION, SDL_LASTEVENT);
+            appState.resumeGrace = 0.5;
+            continue;
+        }
+
+        // Pace the loop at ~60 fps. With a real vsync renderer RenderPresent
+        // already blocks ~16.7 ms, so this is a no-op there; on plain GLES2
+        // handhelds (where SDL reports vsync but the driver never syncs) it
+        // keeps the loop from burning CPU at hundreds of fps.
+        Uint64 frameEnd = SDL_GetPerformanceCounter();
+        double spent = (double)(frameEnd - tNow) / freq;
+        const double frameBudget = 1.0 / 61.0;
+        if (spent < frameBudget) SDL_Delay((Uint32)((frameBudget - spent) * 1000.0));
+
+        if (!snapshotPath.empty() && frameCount >= snapshotFrame) {
+            // Flush pending draws and give the GPU a moment to commit them:
+            // on the Metal renderer ReadPixels can otherwise return a stale frame.
+            SDL_RenderFlush(ren);
+            SDL_Delay(250);
+            int ow = 0, oh = 0;
+            SDL_GetRendererOutputSize(ren, &ow, &oh);
+            SDL_Surface* surf = SDL_CreateRGBSurfaceWithFormat(0, ow, oh, 32, SDL_PIXELFORMAT_RGBA32);
+            if (surf) {
+                SDL_RenderReadPixels(ren, nullptr, SDL_PIXELFORMAT_RGBA32, surf->pixels, surf->pitch);
+                if (IMG_SavePNG(surf, snapshotPath.c_str()) != 0)
+                    std::fprintf(stderr, "snapshot failed: %s\n", SDL_GetError());
+                else
+                    std::printf("snapshot written: %s\n", snapshotPath.c_str());
+                SDL_FreeSurface(surf);
+            }
+            running = false;
+        }
     }
 
     ui.shutdown();

@@ -1,9 +1,11 @@
 #pragma once
+#include <SDL.h>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <fstream>
 #include <mutex>
+#include <vector>
 
 // Minimal CI (case-insensitive) hash for std::unordered_map<std::string, T>
 struct ci_hash {
@@ -50,34 +52,41 @@ inline AliasMap loadAliases(const std::string& path) {
     return aliases;
 }
 
-// Global cache (one-time initialization)
-static const AliasMap& getAliasCache() {
+// Global cache (one-time initialization). baseDir is the app directory that
+// holds alias.txt; without it we fall back to the usual dev/install locations.
+static const AliasMap& getAliasCache(const std::string& baseDir = "") {
     static AliasMap aliases;
-    static bool loaded = false;
     static std::once_flag flag;
-    std::call_once(flag, []() {
-        // Try to find alias.txt relative to executable
+    std::call_once(flag, [baseDir]() {
+        std::vector<std::string> candidates;
+        if (!baseDir.empty()) candidates.push_back(baseDir + "alias.txt");
         char* base = SDL_GetBasePath();
         if (base) {
             std::string exeDir = base;
             SDL_free(base);
-            std::string aliasPath = exeDir + "../alias.txt";
-            aliases = loadAliases(aliasPath);
+            if (!exeDir.empty() && exeDir.back() == '/') exeDir.pop_back();
+            candidates.push_back(exeDir + "/../alias.txt");
+            candidates.push_back(exeDir + "/alias.txt");
+        }
+        candidates.push_back("/usr/share/launcher/alias.txt");
+        for (const auto& path : candidates) {
+            aliases = loadAliases(path);
+            if (!aliases.empty()) break;
         }
     });
     return aliases;
 }
 
 // Resolve a ROM stem to its proper name, or return the stem unchanged if no alias exists
-static std::string resolveAlias(const std::string& romStem) {
-    const auto& aliases = getAliasCache();
+static std::string resolveAlias(const std::string& romStem, const std::string& baseDir = "") {
+    const auto& aliases = getAliasCache(baseDir);
     auto it = aliases.find(romStem);
     if (it != aliases.end()) return it->second;
     return romStem;
 }
 
 // Resolve a full ROM filename (with extension) to its proper name
-static std::string resolveRomName(const std::string& romFilename) {
+static std::string resolveRomName(const std::string& romFilename, const std::string& baseDir = "") {
     // Extract stem (remove extension)
     std::string stem;
     size_t dot = romFilename.find_last_of('.');
@@ -86,5 +95,5 @@ static std::string resolveRomName(const std::string& romFilename) {
     } else {
         stem = romFilename;
     }
-    return resolveAlias(stem);
+    return resolveAlias(stem, baseDir);
 }

@@ -1,19 +1,57 @@
-CXX = g++
-CXXFLAGS = -std=c++17 -O2 -pipe -Wall -Wextra
-CFLAGS = $(shell pkg-config --cflags sdl2 sdl2_image sdl2_ttf)
-LIBS   = $(shell pkg-config --libs sdl2 sdl2_image sdl2_ttf)
+# Plain Makefile build for the launcher.
+#
+# Cross-compiling works by overriding the toolchain variables, e.g. with the
+# knulli buildroot toolchains:
+#
+#   make CXX=<host>/bin/arm-buildroot-linux-gnueabihf-g++ \
+#        PKG_CONFIG=<host>/bin/pkg-config \
+#        PKG_CONFIG_SYSROOT_DIR=<host>/arm-buildroot-linux-gnueabihf/sysroot \
+#        PKG_CONFIG_LIBDIR=<host>/arm-buildroot-linux-gnueabihf/sysroot/usr/lib/pkgconfig
+#
+# Buildroot itself does this for us (see package/utils/launcher/launcher.mk).
 
-# Phase 1: main.cpp only. Restore the full list as sources land:
-# SRCS = src/main.cpp src/ui.cpp src/rom.cpp src/cover.cpp src/view.cpp
-SRCS = src/main.cpp
+CXX      ?= g++
+PKG_CONFIG ?= pkg-config
 
-launcher: $(SRCS) src/lib.h
-	$(CXX) $(CXXFLAGS) $(CFLAGS) -o launcher $(SRCS) $(LIBS)
+# -std stays out of CXXFLAGS so a buildroot-provided CXXFLAGS is preserved.
+STD      ?= -std=c++17
+CXXFLAGS ?= -O2 -pipe -Wall -Wextra
+CFLAGS   ?=
+LDFLAGS  ?=
+
+# The binary goes into build/ so the app directory (config.ini, assets/, ...)
+# stays one level above it while developing.
+BUILD_DIR ?= build
+
+# SDL2 discovery: pkg-config when available, plain -l flags otherwise.
+SDL_CFLAGS := $(shell $(PKG_CONFIG) --cflags sdl2 SDL2_image SDL2_ttf 2>/dev/null)
+SDL_LIBS   := $(shell $(PKG_CONFIG) --libs  sdl2 SDL2_image SDL2_ttf 2>/dev/null)
+ifeq ($(SDL_LIBS),)
+  # No pkg-config (or SDL2 installed without a .pc file).
+  # Fall back to the Homebrew SDL2 locations on macOS, plain -l elsewhere.
+  ifeq ($(shell uname -s),Darwin)
+    BREW_PREFIX ?= $(shell command -v brew 2>/dev/null >/dev/null && brew --prefix)
+    SDL_CFLAGS  = -I$(BREW_PREFIX)/include/SDL2
+    SDL_LIBS    = -L$(BREW_PREFIX)/lib -lSDL2 -lSDL2_image -lSDL2_ttf
+  else
+    SDL_CFLAGS  =
+    SDL_LIBS    = -lSDL2 -lSDL2_image -lSDL2_ttf
+  endif
+endif
+
+# Phase 1: the launcher plus the menu and view panels. Restore the full list as
+# more sources land: src/ui.cpp src/rom.cpp src/cover.cpp
+SRCS = src/main.cpp src/menu.cpp src/view.cpp
+HDRS = src/lib.h src/ui.h src/config.h src/alias.h src/menu.h src/view.h
+
+launcher: $(SRCS) $(HDRS)
+	@mkdir -p $(BUILD_DIR)
+	$(CXX) $(STD) $(CXXFLAGS) $(CFLAGS) $(SDL_CFLAGS) -o $(BUILD_DIR)/launcher $(SRCS) $(SDL_LIBS) $(LDFLAGS)
 
 run: launcher
-	./launcher
+	./$(BUILD_DIR)/launcher
 
 clean:
-	rm -f launcher
+	rm -f $(BUILD_DIR)/launcher launcher
 
 .PHONY: run clean
