@@ -6,6 +6,12 @@
 #include "ui.h"
 #include "wifi.h"
 
+// The backlight dial is a percentage of the panel's PWM range. The gl5201 node
+// accepts 0..max_brightness (160 on this board), but the PWM flickers below about
+// 24 counts, so 15% is as dim as the UI goes. main.cpp uses the same floor when it
+// writes the raw value.
+static const int kBrightnessFloor = 15;
+
 // A row in a data-driven menu card. These are the rows that can live in the
 // external menus.json file: simple commands, toggles, cycles and sliders.
 struct MenuOption {
@@ -118,6 +124,17 @@ public:
             refreshSoundCard();
     }
 
+    // BRIGHTNESS card: the LCD backlight, a percentage of the panel's PWM range.
+    // The launcher writes it straight to the gl5201 sysfs node, so the level is
+    // global - it applies to the front end and to whatever emulator is running.
+    int brightnessValue() const { return brightnessPercent; }
+    void setBrightness(int p) {
+        brightnessPercent = p < kBrightnessFloor ? kBrightnessFloor
+                                                : (p > 100 ? 100 : p);
+        if (submenuIndex >= 0 && mainPanel.rows[submenuIndex].label == "BRIGHTNESS")
+            refreshBrightnessCard();
+    }
+
 private:
     void setHighlightColor(uint32_t c);
     std::string highlightName() const { return highlightLabel; }
@@ -148,6 +165,7 @@ private:
     void refreshNetworkCard();
     void refreshUiCard();
     void refreshSoundCard();
+    void refreshBrightnessCard();
     void refreshGenericCard();
     void openEntry(MenuEntry* entry);
     void handleGenericInput(int key);
@@ -203,6 +221,9 @@ private:
     // SOUND card state: the global output level and the mute switch.
     int volumePercent = 100;
     bool muteOutput = false;
+
+    // BRIGHTNESS card state: the LCD backlight level in percent of the PWM range.
+    int brightnessPercent = 100;
 
     std::vector<MenuEntry> menuEntries;
     std::vector<MenuEntry*> menuStack;

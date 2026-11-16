@@ -104,6 +104,10 @@ struct AppConfig {
     // config.ini and the driver re-reads it while a game is running.
     int volume = 100;
     bool volumeMuted = false;
+    // LCD backlight level, as a percentage of the panel's PWM range (config.ini
+    // [settings] lcdBrightness). The gl5201 node takes 0..max_brightness (160 on
+    // this board); the dial floor is 15% because the PWM flickers below ~24 counts.
+    int lcdBrightness = 100;
     LaunchSettings launch;      // how a rom is started (config.ini [launch])
     // Three independent text scales (config.ini [settings], and the USER INTERFACE
     // menu card). Each board's panel is different, so the type is tuned by role
@@ -342,6 +346,11 @@ static void parseSettings(const std::string& baseDir, AppConfig& cfg) {
                 std::string v = lower(trim(settings["mute"]));
                 cfg.volumeMuted = (v == "1" || v == "true" || v == "yes" || v == "on");
             }
+            // LCD backlight: percent of the panel's PWM range (15..100).
+            if (settings.count("lcdBrightness")) {
+                int b = clampi(std::atoi(trim(settings["lcdBrightness"]).c_str()), 0, 100);
+                if (b > 0) cfg.lcdBrightness = b;
+            }
             // stripLabels = all | selected. Anything else keeps the default.
             if (settings.count("stripLabels")) {
                 std::string v = lower(trim(settings["stripLabels"]));
@@ -464,10 +473,13 @@ struct InputFrame {
     bool pageRight = false; // R1 / next page
     bool volUp = false;    // select + d-pad up: mixer level up (edge-triggered)
     bool volDown = false;  // select + d-pad down: mixer level down
+    bool briUp = false;    // select + d-pad right: backlight up
+    bool briDown = false;  // select + d-pad left: backlight down
 
     bool any() const {
         return dx != 0 || dy != 0 || select || back || home || end_ || gridToggle ||
-               viewMenu || menu || pageLeft || pageRight || volUp || volDown;
+               viewMenu || menu || pageLeft || pageRight || volUp || volDown ||
+               briUp || briDown;
     }
 };
 
@@ -934,6 +946,91 @@ static void initVolume(AppConfig& cfg) {
     setVolume(cfg, cfg.volume, cfg.volumeMuted);
 }
 
+// =================================================================== display
+//
+// The panel's backlight is a PWM on the gl5201 driver, reachable through sysfs as
+// /sys/class/backlight/gl5201_pwm_backlight/brightness (0..max_brightness, 160 on
+// this board; the kernel clamps whatever is written). sysfs always comes back at
+// the stock 150 after a reboot, so the launcher keeps its own level in
+// brightness.ini next to volume.ini and re-applies it every time it starts. The
+// dial is a percentage of the PWM range and stops at 15% (24 counts), below which
+// the backlight flickers.
+static const int kBacklightFloorRaw = 24;      // counts the panel will tolerate
+
+static std::string backlightPath() {
+    return "/sys/class/backlight/gl5201_pwm_backlight/brightness";
+}
+
+static int backlightMax() {
+    static int max = 0;
+    if (max == 0) {
+        int v = 0;
+        std::ifstream f("/sys/class/backlight/gl5201_pwm_backlight/max_brightness");
+        if (f >> v && v > 0) max = v;
+        else max = 160;
+    }
+    return max;
+}
+
+// percent -> PWM counts, clamped to the range the panel is happy with.
+static int backlightRaw(int percent) {
+    int max = backlightMax();
+    percent = clampi(percent, kBrightnessFloor, 100);
+    return clampi(percent * max / 100, kBacklightFloorRaw, max);
+}
+
+static std::string brightnessPath(const AppConfig& cfg) {
+    return joinPath(cfg.baseDir, "brightness.ini");
+}
+
+// .new + rename again: exFAT has no atomic replace.
+static void writeBrightnessFile(const AppConfig& cfg) {
+    std::string path = brightnessPath(cfg);
+    std::string tmp = path + ".new";
+    std::ofstream f(tmp);
+    if (!f) return;
+    f << "# LCD backlight level, written by the launcher: Settings -> Brightness,\n"
+      << "# or select + d-pad left/right. Percent of the panel's PWM range.\n";
+    f << "[settings]\n";
+    f << "lcdBrightness = " << cfg.lcdBrightness << "\n";
+    f.flush();
+    f.close();
+    if (rename(tmp.c_str(), path.c_str()) != 0) remove(tmp.c_str());
+}
+
+// Writes the level to the panel and remembers it. Returns false when the
+// backlight node is not there (a board without a PWM backlight).
+static bool setBrightness(AppConfig& cfg, int percent) {
+    percent = clampi(percent, kBrightnessFloor, 100);
+    int raw = backlightRaw(percent);
+    std::ofstream f(backlightPath());
+    if (!f) {
+        if (getenv("LAUNCHER_DEBUG"))
+            std::fprintf(stderr, "brightness: %s not writable\n", backlightPath().c_str());
+        cfg.lcdBrightness = percent;
+        writeBrightnessFile(cfg);
+        return false;
+    }
+    f << raw << "\n";
+    f.flush();
+    if (!f.good()) return false;
+    cfg.lcdBrightness = percent;
+    writeBrightnessFile(cfg);
+    if (getenv("LAUNCHER_DEBUG"))
+        std::fprintf(stderr, "brightness: %d%% (raw %d/%d)\n", percent, raw, backlightMax());
+    return true;
+}
+
+// config.ini seeds the level, brightness.ini from an earlier session wins.
+static void initBrightness(AppConfig& cfg) {
+    auto ini = parseIni(brightnessPath(cfg));
+    auto it = ini.find("settings");
+    if (it != ini.end() && it->second.count("lcdBrightness"))
+        cfg.lcdBrightness = clampi(std::atoi(trim(it->second.at("lcdBrightness")).c_str()),
+                                   kBrightnessFloor, 100);
+    setBrightness(cfg, cfg.lcdBrightness);
+}
+
 // D-pad and Select as plain held booleans, without the repeat bookkeeping
 // readGamepad adds. Shared by the front-end input handler and the listener that
 // runs while an emulator owns the screen.
@@ -975,22 +1072,28 @@ static void padHeld(const GamepadState& gp, bool& up, bool& down, bool& left,
 
 // Runs while an emulator owns the display: the launcher's own loop is blocked in
 // launchGame(), so this thread is the only thing that can react to the pad during
-// a game. select + d-pad up/down steps the mixer; the OSS driver picks the new
-// volume.ini up on its next write, so there is nothing else to draw.
-static void padVolumeLoop(const GamepadState& gp, AppConfig& cfg, std::atomic<bool>& stop) {
+// a game. select + d-pad up/down steps the mixer and select + d-pad left/right
+// steps the backlight; the OSS driver picks the new volume.ini up on its next
+// write, and the backlight is a sysfs write, so there is nothing to draw.
+static void padLevelLoop(const GamepadState& gp, AppConfig& cfg, std::atomic<bool>& stop) {
     if (!gp.pad && !gp.js) return;
     while (!stop.load()) {
         SDL_Event e;
         while (SDL_PollEvent(&e)) {}   // keep SDL's queue from growing during a long game
         bool up, down, left, right, select;
         padHeld(gp, up, down, left, right, select);
+        bool fired = false;
         if (select && (up || down)) {
             int v = clampi(gVolume.load() + (up ? 5 : -5), 0, 100);
             setVolume(cfg, v, false);   // raising the level unmutes
-            SDL_Delay(250);             // repeat rate while both keys are held
-        } else {
-            SDL_Delay(30);
+            fired = true;
         }
+        if (select && (left || right)) {
+            int b = clampi(cfg.lcdBrightness + (right ? 5 : -5), kBrightnessFloor, 100);
+            if (b != cfg.lcdBrightness) setBrightness(cfg, b);
+            fired = true;
+        }
+        SDL_Delay(fired ? 250 : 30);    // repeat rate while both keys are held
     }
 }
 
@@ -1029,7 +1132,8 @@ static InputFrame readGamepad(const GamepadState& gp, double dt) {
     static bool debugTrace = getenv("LAUNCHER_DEBUG") != nullptr;
 
     static RepeatState rUp, rDown, rLeft, rRight, rSelect, rBack, rView, rCycle, rLast,
-                       rMenu, rFirst, rPageL, rPageR, rVolUp, rVolDown;
+                       rMenu, rFirst, rPageL, rPageR, rVolUp, rVolDown,
+                       rBriLeft, rBriRight;
 
     auto trigger = [&](bool held, RepeatState& st, double delay) {
         return edgeOrRepeat(held, st.pressed, st.hold, dt, delay);
@@ -1049,11 +1153,14 @@ static InputFrame readGamepad(const GamepadState& gp, double dt) {
     if (trigger(left, rLeft, kRepeatDelay)) in.dx -= 1;
     if (trigger(right, rRight, kRepeatDelay)) in.dx += 1;
 
-    // select + d-pad up/down is the global volume shortcut. When it fires, Select
-    // must not also toggle the View panel and the d-pad must not move the
-    // selection: the mixer consumes the frame.
+    // select + d-pad up/down is the global volume shortcut, and select + d-pad
+    // left/right the backlight shortcut. When either fires, Select must not also
+    // toggle the View panel and the d-pad must not move the selection: the level
+    // change consumes the frame.
     if (selectHeld && up)   in.volUp   = trigger(up, rVolUp, kRepeatDelay);
     if (selectHeld && down) in.volDown = trigger(down, rVolDown, kRepeatDelay);
+    if (selectHeld && left)  in.briDown = trigger(left, rBriLeft, kRepeatDelay);
+    if (selectHeld && right) in.briUp   = trigger(right, rBriRight, kRepeatDelay);
 
     // Typical layout: A selects, B goes back, Select opens the View panel (the
     // right-hand menu where the view type and its element counts are chosen), X
@@ -1089,6 +1196,10 @@ static InputFrame readGamepad(const GamepadState& gp, double dt) {
     if (in.volUp || in.volDown) {
         in.viewMenu = false;
         in.dy = 0;
+    }
+    if (in.briUp || in.briDown) {
+        in.viewMenu = false;
+        in.dx = 0;
     }
 
     if (debugTrace && gp.raw) traceRawButtons(gp.js);
@@ -4453,6 +4564,7 @@ int main(int argc, char** argv) {
     double cliScrollSpeed = -1.0; // --desc-scroll-speed X: px/s of the scroll-up loop
     double cliScrollHold = -1.0;  // --desc-scroll-hold X: seconds held at each end
     int cliVolume = -1;       // --volume N: global mixer level for this run (0..100)
+    int cliBrightness = -1;   // --brightness N: LCD backlight for this run (15..100)
     bool noLaunch = false;  // --no-launch: print the command instead of starting the game
     bool noDaemon = false;  // --no-daemon: exec emulatorlauncher instead of asking configgend
     double cliFontScale = 0.0;  // --font-scale X: base text scale for this run
@@ -4481,6 +4593,7 @@ int main(int argc, char** argv) {
         if (std::string(argv[i]) == "--desc-scroll-speed") { cliScrollSpeed = std::atof(argv[i + 1]); continue; }
         if (std::string(argv[i]) == "--desc-scroll-hold") { cliScrollHold = std::atof(argv[i + 1]); continue; }
         if (std::string(argv[i]) == "--volume") { cliVolume = std::atoi(argv[i + 1]); continue; }
+        if (std::string(argv[i]) == "--brightness") { cliBrightness = std::atoi(argv[i + 1]); continue; }
         if (std::string(argv[i]) == "--system") { startSystem = argv[i + 1]; continue; }
         if (std::string(argv[i]) == "--art") { cliArt = argv[i + 1]; continue; }
         if (std::string(argv[i]) == "--background") { cliBg = argv[i + 1]; continue; }
@@ -4563,6 +4676,8 @@ int main(int argc, char** argv) {
     // --volume overrides for this run.
     initVolume(cfg);
     if (cliVolume >= 0) setVolume(cfg, cliVolume, cfg.volumeMuted);
+    initBrightness(cfg);
+    if (cliBrightness >= 0) setBrightness(cfg, cliBrightness);
     cfg.systems = loadSystemConfig(baseDir + "config.ini", cfg.defaultCoverDir, cfg.defaultArtOrder);
     loadCoreOverrides(cfg, cfg.systems);
     if (!cliCore.empty()) {
@@ -4753,6 +4868,7 @@ int main(int argc, char** argv) {
                                 cfg.showHints, cfg.statusVisible, cfg.highlightColor,
                                 cfg.showDescriptions, cfg.stripLabelsSelectedOnly);
     appState.menu.setSoundSettings(cfg.volume, cfg.volumeMuted);
+    appState.menu.setBrightness(cfg.lcdBrightness);
     appState.view.setScale(cfg.menuScale);
     appState.view.setHighlightColor(cfg.highlightColor);
 
@@ -4879,16 +4995,29 @@ int main(int argc, char** argv) {
             else if (inj.key == "right") in.dx = 1.0f;
             else if (inj.key == "volu") in.volUp = true;
             else if (inj.key == "voldown") in.volDown = true;
+            else if (inj.key == "briup") in.briUp = true;
+            else if (inj.key == "bridown") in.briDown = true;
         }
-        // select + d-pad up/down is the global volume shortcut. It is handled
-        // before the menu and the view panel so it works from every screen, and
-        // readGamepad already swallowed the d-pad press for this frame.
+        // select + d-pad up/down is the global volume shortcut, and select + d-pad
+        // left/right the backlight shortcut. Both are handled before the menu and
+        // the view panel so they work from every screen, and readGamepad already
+        // swallowed the d-pad press for this frame.
         if (in.volUp || in.volDown) {
             int v = clampi(cfg.volume + (in.volUp ? 5 : -5), 0, 100);
             if (v != cfg.volume || cfg.volumeMuted) {
                 setVolume(cfg, v, false);
                 appState.menu.setSoundSettings(cfg.volume, cfg.volumeMuted);
                 appState.notice = "VOLUME " + std::to_string(cfg.volume) + "%";
+                appState.noticeColor = (int)cfg.highlightColor;
+                appState.noticeTime = 1.6f;
+            }
+        }
+        if (in.briUp || in.briDown) {
+            int b = clampi(cfg.lcdBrightness + (in.briUp ? 5 : -5), kBrightnessFloor, 100);
+            if (b != cfg.lcdBrightness) {
+                setBrightness(cfg, b);
+                appState.menu.setBrightness(cfg.lcdBrightness);
+                appState.notice = "BRIGHTNESS " + std::to_string(cfg.lcdBrightness) + "%";
                 appState.noticeColor = (int)cfg.highlightColor;
                 appState.noticeTime = 1.6f;
             }
@@ -4937,6 +5066,13 @@ int main(int argc, char** argv) {
             cfg.highlightColor = appState.menu.uiHighlightColor();
         if (cfg.volume != appState.menu.soundVolume() || cfg.volumeMuted != appState.menu.soundMuted())
             setVolume(cfg, appState.menu.soundVolume(), appState.menu.soundMuted());
+        // The Brightness card holds the live backlight level; setBrightness clamps it
+        // to the range the panel tolerates, so put the card back in step with what
+        // the panel actually got.
+        if (cfg.lcdBrightness != appState.menu.brightnessValue()) {
+            setBrightness(cfg, appState.menu.brightnessValue());
+            appState.menu.setBrightness(cfg.lcdBrightness);
+        }
         appState.view.setHighlightColor(cfg.highlightColor);
         // View panel (Select): the d-pad walks the rows, A changes the view type,
         // < / > change the number of elements, B closes it. Every change is applied
@@ -5019,10 +5155,11 @@ int main(int argc, char** argv) {
             releaseViewMemory(appState);
             // The launcher's loop is blocked while the emulator runs, so a small
             // listener keeps the pad reachable: select + d-pad up/down still moves
-            // the mixer level, and the OSS driver reads the new volume.ini as the
-            // game writes its next audio block.
+            // the mixer level, select + d-pad left/right the backlight, and the OSS
+            // driver reads the new volume.ini as the game writes its next audio
+            // block.
             std::atomic<bool> padStop{false};
-            std::thread padVol(padVolumeLoop, std::ref(pad), std::ref(cfg), std::ref(padStop));
+            std::thread padVol(padLevelLoop, std::ref(pad), std::ref(cfg), std::ref(padStop));
             int code = launchGame(cfg.launch, gi, padInfo(pad));
             padStop.store(true);
             if (padVol.joinable()) padVol.join();

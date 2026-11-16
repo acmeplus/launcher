@@ -390,15 +390,12 @@ std::vector<MenuEntry> fallbackMenuEntries() {
     {"label":"GAME","type":"menu","hint":"DPAD NAVIGATE  A CHANGE  B BACK","options":[{"label":"GAME","type":"command","value":"CONFIGGEN SYSTEM SETTINGS","set_command":"echo knulli game settings are handled by configgen"}]},
     {"label":"USER INTERFACE","type":"ui","hint":"DPAD  < > ADJUST  A CHANGE  B BACK"},
     {"label":"SOUND","type":"sound","hint":"< > ADJUST  A MUTE"},
+    {"label":"BRIGHTNESS","type":"brightness","hint":"< > ADJUST  A MAX"},
     {"label":"NETWORK","type":"wifi","hint":"DPAD NAVIGATE  A CHANGE  B BACK"},
     {"label":"DEVICE","type":"menu","hint":"DPAD NAVIGATE  A OPEN  B BACK","children":[
       {"label":"POWER","type":"menu","hint":"DPAD NAVIGATE  A CHANGE  B BACK","options":[
         {"label":"AC MODE","type":"cycle","choices":["balanced","highperformance","powersaver"],"get_command":"/usr/bin/knulli-settings-get global.powermode","set_command":"/usr/bin/knulli-settings-set global.powermode %s && /usr/bin/knulli-power-mode %s"},
         {"label":"BATTERY MODE","type":"cycle","choices":["balanced","highperformance","powersaver"],"get_command":"/usr/bin/knulli-settings-get global.batterymode","set_command":"/usr/bin/knulli-settings-set global.batterymode %s && /usr/bin/knulli-power-mode battery"}
-      ]},
-      {"label":"DISPLAY","type":"menu","hint":"DPAD  < > ADJUST  A CHANGE  B BACK","options":[
-        {"label":"BRIGHTNESS","type":"slider","min":0,"max":100,"step":10,"unit":"%","availability_command":"/usr/bin/knulli-brightness","get_command":"/usr/bin/knulli-brightness","set_command":"/usr/bin/knulli-brightness %d","value":"50"},
-        {"label":"COLOR TEMP","type":"slider","min":0,"max":100,"step":10,"unit":"%","availability_command":"/usr/bin/knulli-display-settings --get-capabilities","get_command":"/usr/bin/knulli-settings-get system.display.temperature","set_command":"/usr/bin/knulli-display-settings temperature %d && /usr/bin/knulli-settings-set system.display.temperature %d","value":"50"}
       ]},
       {"label":"RGB LED","type":"menu","hint":"DPAD NAVIGATE  A CHANGE  B BACK","options":[
         {"label":"LED","type":"toggle","availability_command":"/usr/bin/knulli-board-capability rgb","get_command":"/usr/bin/knulli-settings-get system.power.led","set_command":"/usr/bin/knulli-power-led power %s","value":"on"}
@@ -428,7 +425,7 @@ std::string menuFileFor(const std::string& baseDir) {
 Menu::Menu() {
     mainPanel.title = "SYSTEM SETTINGS";
     mainPanel.hint = "DPAD NAVIGATE  A OPEN  B CLOSE";
-    for (const char* e : {"CONTROLLER", "GAME", "USER INTERFACE", "SOUND",
+    for (const char* e : {"CONTROLLER", "GAME", "USER INTERFACE", "SOUND", "BRIGHTNESS",
                           "NETWORK", "DEVICE", "ADVANCED", "QUIT"})
         mainPanel.rows.push_back({e, "", -1, -1, false, true});
 
@@ -812,6 +809,14 @@ void Menu::buildSubmenu(int entry) {
         return;
     }
 
+    if (type == "brightness" || name == "BRIGHTNESS") {
+        subPanel.hint = currentEntry && !currentEntry->hint.empty()
+                        ? currentEntry->hint
+                        : "< > ADJUST  A MAX";
+        refreshBrightnessCard();
+        return;
+    }
+
     if (type == "power" || name == "QUIT") {
         mode = Mode::Power;
 
@@ -1051,6 +1056,24 @@ void Menu::refreshSoundCard() {
     subPanel.subtitle = "select + dpad up/down";
 }
 
+// The BRIGHTNESS card: the panel's backlight. The launcher writes the level to
+// /sys/class/backlight/gl5201_pwm_backlight/brightness (0..max_brightness, 160 on
+// this board), so one number dims the front end and every emulator alike, and it
+// survives a reboot through brightness.ini. The dial stops at 15% because the PWM
+// flickers below about 24 counts.
+void Menu::refreshBrightnessCard() {
+    subPanel.rows.clear();
+
+    Row lcd;
+    lcd.label = "LCD";
+    lcd.num = brightnessPercent;
+    lcd.value = std::to_string(brightnessPercent) + "%";
+    lcd.actionable = true;   // A puts it back to full
+    subPanel.rows.push_back(lcd);
+
+    subPanel.subtitle = "select + dpad left/right";
+}
+
 void Menu::runPowerAction(const std::string& action) {
     pendingPowerAction.clear();
     close();
@@ -1161,6 +1184,30 @@ void Menu::handleSubInput(int key) {
             if (debug()) std::fprintf(stderr, "sound: %s %d%%\n", row.c_str(), muteOutput ? 0 : volumePercent);
         }
         refreshSoundCard();
+        return;
+    }
+
+    if (type == "brightness" || name == "BRIGHTNESS") {
+        const int n = (int)subPanel.rows.size();
+        if (key == 0) {  // up
+            if (subPanel.selected > 0) --subPanel.selected;
+            return;
+        }
+        if (key == 1) {  // down
+            if (subPanel.selected < n - 1) ++subPanel.selected;
+            return;
+        }
+
+        const std::string row = subPanel.rows[subPanel.selected].label;
+        if ((key == 3 || key == 4) && row == "LCD") {
+            int dir = (key == 4) ? 1 : -1;
+            brightnessPercent = clampi(brightnessPercent + 5 * dir, kBrightnessFloor, 100);
+            if (debug()) std::fprintf(stderr, "brightness: %d%%\n", brightnessPercent);
+        } else if (key == 2) {
+            brightnessPercent = 100;
+            if (debug()) std::fprintf(stderr, "brightness: max\n");
+        }
+        refreshBrightnessCard();
         return;
     }
 
