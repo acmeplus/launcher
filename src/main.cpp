@@ -1126,12 +1126,35 @@ static void traceRawButtons(SDL_Joystick* js) {
 static constexpr double kRepeatDelay = 0.18;
 static constexpr double kMenuDelay = 1e9;
 
-static InputFrame readGamepad(const GamepadState& gp, double dt) {
+// Keys held by the --script injector, so pad timing (a Select tap vs a Select
+// hold) can be exercised headlessly. Fed into readGamepad as if the pad were
+// pressed.
+struct SyntheticPad {
+    bool up = false, down = false, left = false, right = false, select = false;
+};
+
+// Select has two jobs: a quick tap opens/closes the View panel, a long hold is the
+// modifier for the volume (up/down) and backlight (left/right) shortcuts. The tap
+// is decided when the button is *released* - and only if it was held for less than
+// kSelectTapMax seconds and was not used as a modifier meanwhile - so keeping Select
+// pressed to use a hotkey never flickers the View panel.
+struct SelectTap {
+    bool down = false;
+    double hold = 0.0;
+    bool usedAsHotkey = false;
+};
+static const double kSelectTapMax = 0.5;
+static SelectTap gSelectTap;
+
+static InputFrame readGamepad(const GamepadState& gp, double dt,
+                              const SyntheticPad& synth = SyntheticPad()) {
     InputFrame in;
-    if (!gp.pad && !gp.js) return in;
+    if (!gp.pad && !gp.js &&
+        !synth.up && !synth.down && !synth.left && !synth.right && !synth.select)
+        return in;
     static bool debugTrace = getenv("LAUNCHER_DEBUG") != nullptr;
 
-    static RepeatState rUp, rDown, rLeft, rRight, rSelect, rBack, rView, rCycle, rLast,
+    static RepeatState rUp, rDown, rLeft, rRight, rSelect, rBack, rCycle, rLast,
                        rMenu, rFirst, rPageL, rPageR, rVolUp, rVolDown,
                        rBriLeft, rBriRight;
 
@@ -1147,6 +1170,14 @@ static InputFrame readGamepad(const GamepadState& gp, double dt) {
 
     bool up = false, down = false, left = false, right = false, selectHeld = false;
     padHeld(gp, up, down, left, right, selectHeld);
+    up = up || synth.up;
+    down = down || synth.down;
+    left = left || synth.left;
+    right = right || synth.right;
+    selectHeld = selectHeld || synth.select;
+    if (debugTrace && (synth.select || synth.up || synth.down || synth.left || synth.right))
+        std::fprintf(stderr, "synth pad at frame %d: sel=%d up=%d down=%d left=%d right=%d\n",
+                     (int)SDL_GetTicks(), synth.select, synth.up, synth.down, synth.left, synth.right);
 
     if (trigger(up, rUp, kRepeatDelay)) in.dy -= 1;
     if (trigger(down, rDown, kRepeatDelay)) in.dy += 1;
@@ -1162,16 +1193,36 @@ static InputFrame readGamepad(const GamepadState& gp, double dt) {
     if (selectHeld && left)  in.briDown = trigger(left, rBriLeft, kRepeatDelay);
     if (selectHeld && right) in.briUp   = trigger(right, rBriRight, kRepeatDelay);
 
-    // Typical layout: A selects, B goes back, Select opens the View panel (the
-    // right-hand menu where the view type and its element counts are chosen), X
-    // quickly cycles through the views, Y jumps to the last item, Start opens the
-    // menu, L1/R1 page, L2/R2 jump to the first / last item. The menu gets a huge
-    // repeat delay so holding Start does not flicker it.
+    // Select: a short tap opens/closes the View panel; a long hold is the modifier
+    // for the volume and backlight shortcuts, so it must not touch the panel. The
+    // decision is made on release.
+    if (selectHeld) {
+        if (!gSelectTap.down) {
+            gSelectTap.down = true;
+            gSelectTap.hold = 0.0;
+            gSelectTap.usedAsHotkey = false;
+        } else {
+            gSelectTap.hold += dt;
+        }
+        if (in.volUp || in.volDown || in.briUp || in.briDown) gSelectTap.usedAsHotkey = true;
+    } else if (gSelectTap.down) {
+        if (gSelectTap.hold < kSelectTapMax && !gSelectTap.usedAsHotkey) in.viewMenu = true;
+        if (getenv("LAUNCHER_DEBUG"))
+            std::fprintf(stderr, "select released after %.2f s %s\n", gSelectTap.hold,
+                         (gSelectTap.hold < kSelectTapMax && !gSelectTap.usedAsHotkey)
+                             ? "=> view" : "=> nothing");
+        gSelectTap.down = false;
+        gSelectTap.hold = 0.0;
+        gSelectTap.usedAsHotkey = false;
+    }
+
+    // Typical layout: A selects, B goes back, X quickly cycles through the views,
+    // Y jumps to the last item, Start opens the menu, L1/R1 page, L2/R2 jump to the
+    // first / last item. The menu gets a huge repeat delay so holding Start does not
+    // flicker it.
     if (gp.pad) {
         in.select     = trigger(mapped(SDL_CONTROLLER_BUTTON_A), rSelect, kRepeatDelay);
         in.back       = trigger(mapped(SDL_CONTROLLER_BUTTON_B), rBack, kRepeatDelay);
-        // SDL's "Back" button is the console's Select.
-        in.viewMenu   = trigger(selectHeld, rView, kRepeatDelay);
         in.gridToggle = trigger(mapped(SDL_CONTROLLER_BUTTON_X), rCycle, kRepeatDelay);
         in.menu       = trigger(mapped(SDL_CONTROLLER_BUTTON_START), rMenu, kMenuDelay);
         // SDL2 has no L2/R2 buttons: the triggers are axes.
@@ -1184,7 +1235,6 @@ static InputFrame readGamepad(const GamepadState& gp, double dt) {
     } else {
         in.select     = trigger(raw(gp.map.a), rSelect, kRepeatDelay);
         in.back       = trigger(raw(gp.map.b), rBack, kRepeatDelay);
-        in.viewMenu   = trigger(selectHeld, rView, kRepeatDelay);
         in.gridToggle = trigger(raw(gp.map.x), rCycle, kRepeatDelay);
         in.end_       = trigger(raw(gp.map.y) || raw(gp.map.r2), rLast, kRepeatDelay);
         in.menu       = trigger(raw(gp.map.start), rMenu, kMenuDelay);
@@ -1221,6 +1271,8 @@ static InputFrame combine(const InputFrame& kb, const InputFrame& gp) {
     in.pageRight = in.pageRight || gp.pageRight;
     in.volUp = in.volUp || gp.volUp;
     in.volDown = in.volDown || gp.volDown;
+    in.briUp = in.briUp || gp.briUp;
+    in.briDown = in.briDown || gp.briDown;
     return in;
 }
 
@@ -4537,8 +4589,9 @@ int main(int argc, char** argv) {
     int selectFrame = 0;    // --select-frame N: inject a select press at frame N
     std::vector<int> menuFrames;  // --menu-frame N[,N...]: inject Start presses at those frames
     std::vector<int> viewFrames;  // --view-frame N[,N...]: inject Select presses (View panel)
-    struct Inject { int frame; std::string key; };
-    std::vector<Inject> injects;  // --script "F:key,F:key,...": inject a press at frame F
+    struct Inject { int frame; std::string key; int frames = 1; };
+    std::vector<Inject> injects;  // --script "F:key[,F:key:N]...": press key at frame F,
+                                   // optionally held for N frames (for tap/hold behaviour)
     // "20,40" -> {20, 40}: frame lists for the headless test hooks.
     auto parseFrames = [](const std::string& spec) {
         std::vector<int> out;
@@ -4624,9 +4677,19 @@ int main(int argc, char** argv) {
                 size_t next = spec.find(',', pos);
                 std::string item = spec.substr(pos, next - pos);
                 size_t colon = item.find(':');
-                if (colon != std::string::npos)
-                    injects.push_back({std::atoi(item.substr(0, colon).c_str()),
-                                       trim(item.substr(colon + 1))});
+                if (colon != std::string::npos) {
+                    std::string key = trim(item.substr(colon + 1));
+                    int held = 1;
+                    // "F:key:N" holds the key for N frames, which is how the
+                    // tap-vs-hold behaviour of Select is exercised headlessly.
+                    size_t colon2 = key.find(':');
+                    if (colon2 != std::string::npos) {
+                        held = std::atoi(key.substr(colon2 + 1).c_str());
+                        key = trim(key.substr(0, colon2));
+                    }
+                    if (held < 1) held = 1;
+                    injects.push_back({std::atoi(item.substr(0, colon).c_str()), key, held});
+                }
                 if (next == std::string::npos) break;
                 pos = next + 1;
             }
@@ -4943,7 +5006,18 @@ int main(int argc, char** argv) {
         kb.home = kb.home || keyIn.home;
         kb.end_ = kb.end_ || keyIn.end_;
         kb.gridToggle = kb.gridToggle || keyIn.gridToggle;
-        InputFrame in = combine(kb, readGamepad(pad, dt));
+        // --script "F:key:N" holds a pad key for N frames. That is the only way to
+        // exercise the tap-vs-hold behaviour of Select without a hand on the pad.
+        SyntheticPad synth;
+        for (const auto& inj : injects) {
+            if (frameCount < inj.frame || frameCount >= inj.frame + inj.frames) continue;
+            if (inj.key == "sel") synth.select = true;
+            else if (inj.key == "up") synth.up = true;
+            else if (inj.key == "down") synth.down = true;
+            else if (inj.key == "left") synth.left = true;
+            else if (inj.key == "right") synth.right = true;
+        }
+        InputFrame in = combine(kb, readGamepad(pad, dt, synth));
         if (appState.resumeGrace > 0.0) {
             // Just back from an emulator: a button still held from the game is not
             // a launcher command.

@@ -386,25 +386,11 @@ std::vector<MenuEntry> fallbackMenuEntries() {
   "title": "SYSTEM SETTINGS",
   "hint": "DPAD NAVIGATE  A OPEN  B CLOSE",
   "entries": [
-    {"label":"CONTROLLER","type":"menu","hint":"DPAD NAVIGATE  A CHANGE  B BACK","options":[{"label":"CONTROLLER","type":"command","value":"SYSTEM CONFIG","set_command":"echo knulli controller configuration is handled by the system"}]},
     {"label":"GAME","type":"menu","hint":"DPAD NAVIGATE  A CHANGE  B BACK","options":[{"label":"GAME","type":"command","value":"CONFIGGEN SYSTEM SETTINGS","set_command":"echo knulli game settings are handled by configgen"}]},
     {"label":"USER INTERFACE","type":"ui","hint":"DPAD  < > ADJUST  A CHANGE  B BACK"},
     {"label":"SOUND","type":"sound","hint":"< > ADJUST  A MUTE"},
     {"label":"BRIGHTNESS","type":"brightness","hint":"< > ADJUST  A MAX"},
     {"label":"NETWORK","type":"wifi","hint":"DPAD NAVIGATE  A CHANGE  B BACK"},
-    {"label":"DEVICE","type":"menu","hint":"DPAD NAVIGATE  A OPEN  B BACK","children":[
-      {"label":"POWER","type":"menu","hint":"DPAD NAVIGATE  A CHANGE  B BACK","options":[
-        {"label":"AC MODE","type":"cycle","choices":["balanced","highperformance","powersaver"],"get_command":"/usr/bin/knulli-settings-get global.powermode","set_command":"/usr/bin/knulli-settings-set global.powermode %s && /usr/bin/knulli-power-mode %s"},
-        {"label":"BATTERY MODE","type":"cycle","choices":["balanced","highperformance","powersaver"],"get_command":"/usr/bin/knulli-settings-get global.batterymode","set_command":"/usr/bin/knulli-settings-set global.batterymode %s && /usr/bin/knulli-power-mode battery"}
-      ]},
-      {"label":"RGB LED","type":"menu","hint":"DPAD NAVIGATE  A CHANGE  B BACK","options":[
-        {"label":"LED","type":"toggle","availability_command":"/usr/bin/knulli-board-capability rgb","get_command":"/usr/bin/knulli-settings-get system.power.led","set_command":"/usr/bin/knulli-power-led power %s","value":"on"}
-      ]},
-      {"label":"USB MODE","type":"menu","hint":"DPAD NAVIGATE  A CHANGE  B BACK","options":[
-        {"label":"USB","type":"cycle","choices":["off","adb"],"get_command":"/usr/bin/knulli-settings-get system.usbmode","set_command":"/usr/bin/knulli-settings-set system.usbmode %s && if [ \"%s\" = \"adb\" ]; then /etc/init.d/S28usbmode restart; else /etc/init.d/S28usbmode stop; fi"}
-      ]}
-    ]},
-    {"label":"ADVANCED","type":"menu","hint":"DPAD NAVIGATE  A CHANGE  B BACK","options":[{"label":"ADVANCED","type":"command","value":"COMING SOON","set_command":"echo knulli advanced settings are handled by the system"}]},
     {"label":"QUIT","type":"power","hint":"A SELECT  B BACK"}
   ]
 })";
@@ -425,8 +411,11 @@ std::string menuFileFor(const std::string& baseDir) {
 Menu::Menu() {
     mainPanel.title = "SYSTEM SETTINGS";
     mainPanel.hint = "DPAD NAVIGATE  A OPEN  B CLOSE";
-    for (const char* e : {"CONTROLLER", "GAME", "USER INTERFACE", "SOUND", "BRIGHTNESS",
-                          "NETWORK", "DEVICE", "ADVANCED", "QUIT"})
+    // The knulli menu also has CONTROLLER, DEVICE and ADVANCED cards, but every
+    // one of them drives /usr/bin/knulli-* tools that this board does not have, so
+    // they are left out of the list rather than shown as dead entries.
+    for (const char* e : {"GAME", "USER INTERFACE", "SOUND", "BRIGHTNESS",
+                          "NETWORK", "QUIT"})
         mainPanel.rows.push_back({e, "", -1, -1, false, true});
 
     if (wifi.available()) wifi.poll();
