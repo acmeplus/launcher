@@ -1676,15 +1676,43 @@ static const RomMeta* romMeta(const AppState& st, const std::string& rom) {
     return it == st.meta.end() ? nullptr : &it->second;
 }
 
+// A rom whose name is another rom's name plus a trailing 'h' is a modified cart
+// of that game: Neo Geo sets write the hack of 2020bb.zip as 2020bbh.zip. The
+// romset alias table labels those "(set 2)" / "(not encrypted)", which
+// cleanTitle() drops, so a hack would otherwise read exactly like the cart it is
+// based on. The base cart has to be known for the suffix to mean anything: either
+// it is on the key, or alias.txt knows its title (kof2003h next to no kof2003.zip).
+static bool isHackOf(const std::string& stem, const AppState& st, const AppConfig& cfg) {
+    if (stem.size() < 2 || std::tolower((unsigned char)stem.back()) != 'h') return false;
+    std::string base = lower(stem.substr(0, stem.size() - 1));
+    if (base.empty()) return false;
+    for (const auto& r : st.roms) {
+        if (lower(pathStem(r)) == base) return true;
+    }
+    return resolveRomName(base, cfg.baseDir) != base;
+}
+
 // Label for a rom: the name the gamelist carries wins over alias.txt, which
-// wins over the file stem (with the romset tags stripped off it).
+// wins over the file stem (with the romset tags stripped off it). A cart that is
+// a hack of another one is named after the game it is based on, with "(hack)" on
+// the end: 2020bbh.zip -> "2020 Super Baseball (hack)".
 static std::string romLabel(const AppState& st, const std::string& rom, const AppConfig& cfg) {
-    const RomMeta* m = romMeta(st, rom);
-    if (m && !m->name.empty()) return m->name;
     std::string stem = pathStem(rom);
-    std::string name = resolveRomName(rom, cfg.baseDir);
-    if (name == stem) name = prettify(stem);
-    return titleCase(cleanTitle(prettify(name)));
+    const RomMeta* m = romMeta(st, rom);
+    std::string title;
+    bool hack = isHackOf(stem, st, cfg);
+    if (m && !m->name.empty()) {
+        title = m->name;
+    } else {
+        // A hack is named after the cart it comes from, not its own romset entry,
+        // which only tells you which set of the same game it is.
+        std::string name = hack ? resolveRomName(stem.substr(0, stem.size() - 1), cfg.baseDir)
+                                : resolveRomName(rom, cfg.baseDir);
+        if (name == stem) name = prettify(stem);
+        title = titleCase(cleanTitle(prettify(name)));
+    }
+    if (hack && lower(title).find("hack") == std::string::npos) title += " (hack)";
+    return title;
 }
 
 // Greedy word wrap of `text` to a pixel width, returning at most `maxLines`
