@@ -4457,6 +4457,7 @@ if (shadowOn) {
                 drawX = tileX - (drawW - coverW) / 2;
                 drawY = hY - (drawH - coverH) / 2;
             }
+            int tileArtX = drawX;
             if (st.curSysConfig) {
                 SDL_Texture* tex = st.covers.loadCover(*st.curSysConfig, st.roms[romIdx]);
                 if (tex) {
@@ -4466,6 +4467,12 @@ if (shadowOn) {
                     float scale = std::min((float)drawW / tw, (float)(drawH - textAreaH) / th);
                     dw = (int)(tw * scale);
                     dh = (int)(th * scale);
+                    // Portrait art is scaled to the slot's height, so it is usually
+                    // narrower than the slot - and with one title per view the slot
+                    // spans the whole strip. Centre the cover inside its slot instead
+                    // of pinning it to the slot's left edge.
+                    int artX = drawX + (drawW - dw) / 2;
+                    tileArtX = artX;
                     adjCoverY = drawY + (tileCoverH - dh) / 2;
                     coverBottom = adjCoverY + dh;
                     if (isCurrent) {
@@ -4483,9 +4490,9 @@ if (shadowOn) {
                         SDL_Texture* shadowTex = st.covers.shadowTexCache.count(h2) ? st.covers.shadowTexCache[h2] : nullptr;
                         int shadowW = st.covers.shadowTexW.count(h2) ? st.covers.shadowTexW[h2] : 0;
                         int shadowH = st.covers.shadowTexH.count(h2) ? st.covers.shadowTexH[h2] : 0;
-                        drawCachedShadow(ui.getRenderer(), drawX, adjCoverY, dw, dh, shadowTex, shadowW, shadowH, shadowOff);
+                        drawCachedShadow(ui.getRenderer(), artX, adjCoverY, dw, dh, shadowTex, shadowW, shadowH, shadowOff);
                     }
-                    SDL_Rect rc{drawX, adjCoverY, dw, dh};
+                    SDL_Rect rc{artX, adjCoverY, dw, dh};
                     SDL_RenderCopyEx(ui.getRenderer(), tex, nullptr, &rc, 0.0, nullptr, SDL_FLIP_NONE);
                 }
             }
@@ -4509,7 +4516,7 @@ if (shadowOn) {
 
               if (isFavorite(st, st.roms[romIdx])) {
                   int sr = clampi((int)(coverH * 0.13f), 4, 9);
-                  int sx = drawX + sr + 2, sy = drawY + sr + 2;
+                  int sx = tileArtX + sr + 2, sy = drawY + sr + 2;
                   drawFilledCircle(ui, sx, sy, sr + 1, hex(0x141a22, 190));
                   drawStar(ui, sx, sy, sr, hex(cfg.highlightColor, 240));
               }
