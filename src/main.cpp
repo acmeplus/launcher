@@ -10,8 +10,11 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include <atomic>
+#include <fcntl.h>
+#include <unistd.h>
 
 #include "lib.h"
 #include "config.h"
@@ -29,6 +32,7 @@
 // layout of the device that is connected.
 struct ControllerMap {
     int a = -1, b = -1, x = -1, y = -1;
+    int d = -1;                              // the fourth face button (A B C D pads)
     int start = -1, select = -1;
     int l1 = -1, r1 = -1, l2 = -1, r2 = -1;
     int up = -1, down = -1, left = -1, right = -1;   // d-pad exposed as buttons
@@ -75,6 +79,11 @@ struct AppConfig {
     int statusWifi = -1;        // 1 = connected, 0 = disconnected
     std::string wifiInterface;  // interface to report in the debug trace
     bool showHints = true;      // controller hint bar at the bottom of every view
+    // config.ini [settings] hintShade / hintShadeAlpha: the hint bar sits on a
+    // borderless band whose alpha ramps down to the bottom of the screen, so the
+    // backdrop fades into it instead of being covered by a box.
+    bool hintShade = true;
+    int hintShadeAlpha = 190;   // opacity in the solid part of the band (0 = no band)
     // Gamelist description of the selected rom (config.ini [settings] descriptions).
     // Off = the description block under the selected cover / beside the cover column
     // is not drawn at all.
@@ -108,7 +117,22 @@ struct AppConfig {
     // [settings] lcdBrightness). The gl5201 node takes 0..max_brightness (160 on
     // this board); the dial floor is 15% because the PWM flickers below ~24 counts.
     int lcdBrightness = 100;
+    // The volume/brightness change notification, drawn like knulli-overlay's
+    // level card: a rounded panel in the top right corner under the status
+    // cluster, with an icon, segment bars filling from the bottom and the value
+    // as a percentage. levelScale is the overlay's own "scale" knob.
+    bool levelPanel = true;
+    int levelSegments = 5;
+    float levelScale = 1.0f;
+    float levelDuration = 1.0f;   // seconds the card lives after the last press;
+                                  // the last 0.5 s of that is the fade-out
     LaunchSettings launch;      // how a rom is started (config.ini [launch])
+    // RetroArch factory settings from config.ini: [core.<core>] applies to every
+    // rom run with that core, [system.<system>] to a rom folder and wins over the
+    // core section. They are written into the --appendconfig file just before a
+    // game starts (see raOverrideText).
+    std::unordered_map<std::string, std::unordered_map<std::string, std::string>> raCoreCfg;
+    std::unordered_map<std::string, std::unordered_map<std::string, std::string>> raSystemCfg;
     // Three independent text scales (config.ini [settings], and the USER INTERFACE
     // menu card). Each board's panel is different, so the type is tuned by role
     // rather than by one global factor:
@@ -316,6 +340,23 @@ static void parseSettings(const std::string& baseDir, AppConfig& cfg) {
                 std::string v = lower(trim(settings["hints"]));
                 cfg.showHints = !(v == "0" || v == "false" || v == "no" || v == "off");
             }
+            if (settings.count("hintShade")) {
+                std::string v = lower(trim(settings["hintShade"]));
+                cfg.hintShade = !(v == "0" || v == "false" || v == "no" || v == "off");
+            }
+            if (settings.count("hintShadeAlpha")) {
+                cfg.hintShadeAlpha = clampi(std::atoi(trim(settings["hintShadeAlpha"]).c_str()), 0, 255);
+            }
+            if (settings.count("levelPanel")) {
+                std::string v = lower(trim(settings["levelPanel"]));
+                cfg.levelPanel = !(v == "0" || v == "false" || v == "no" || v == "off");
+            }
+            if (settings.count("levelSegments"))
+                cfg.levelSegments = clampi(std::atoi(trim(settings["levelSegments"]).c_str()), 1, 12);
+            if (settings.count("levelScale"))
+                cfg.levelScale = (float)clampd(std::atof(trim(settings["levelScale"]).c_str()), 0.5, 2.0);
+            if (settings.count("levelDuration"))
+                cfg.levelDuration = (float)clampd(std::atof(trim(settings["levelDuration"]).c_str()), 0.3, 6.0);
             if (settings.count("descriptions")) {
                 std::string v = lower(trim(settings["descriptions"]));
                 cfg.showDescriptions = !(v == "0" || v == "false" || v == "no" || v == "off");
@@ -390,6 +431,7 @@ static void parseSettings(const std::string& baseDir, AppConfig& cfg) {
             take("b", cfg.controller.b);
             take("x", cfg.controller.x);
             take("y", cfg.controller.y);
+            take("d", cfg.controller.d);
             take("start", cfg.controller.start);
             take("select", cfg.controller.select);
             take("l1", cfg.controller.l1);
@@ -443,6 +485,20 @@ static void parseSettings(const std::string& baseDir, AppConfig& cfg) {
                 std::string v = lower(trim(found->second));
                 cfg.launch.execInPlace = (v == "1" || v == "true" || v == "yes" || v == "on");
             }
+            // override = the file RetroArch is started with --appendconfig. Set
+            // only where the emulator is RetroArch; without it the [core.*] and
+            // [system.*] sections below are ignored.
+            found = l.find("override");
+            if (found != l.end()) cfg.launch.overrideFile = trim(found->second);
+        }
+
+        // [core.<core>] and [system.<system>]: RetroArch factory defaults. Keys
+        // are RetroArch setting names, exactly as in retroarch.cfg.
+        for (const auto& kv : ini) {
+            if (kv.first.size() > 5 && kv.first.compare(0, 5, "core.") == 0)
+                cfg.raCoreCfg[kv.first.substr(5)] = kv.second;
+            else if (kv.first.size() > 7 && kv.first.compare(0, 7, "system.") == 0)
+                cfg.raSystemCfg[kv.first.substr(7)] = kv.second;
         }
     }
     // Resolve relative background dir to an absolute path (mirrors romsDir handling).
@@ -475,11 +531,12 @@ struct InputFrame {
     bool volDown = false;  // select + d-pad down: mixer level down
     bool briUp = false;    // select + d-pad right: backlight up
     bool briDown = false;  // select + d-pad left: backlight down
+    bool fav = false;      // select + D: mark the title under the cursor as a favourite
 
     bool any() const {
         return dx != 0 || dy != 0 || select || back || home || end_ || gridToggle ||
                viewMenu || menu || pageLeft || pageRight || volUp || volDown ||
-               briUp || briDown;
+               briUp || briDown || fav;
     }
 };
 
@@ -521,6 +578,8 @@ static bool gridGPressed = false;
 static double gridGHoldTime = 0;
 static bool viewVPressed = false;
 static double viewVHoldTime = 0;
+static bool favPressed = false;
+static double favHoldTime = 0;
 
 static InputFrame readKeyboard(double dt) {
     InputFrame in;
@@ -691,6 +750,22 @@ static void processKeydown(SDL_Keycode sym, InputFrame& in, double dt) {
         }
         break;
     }
+    case SDLK_f: {
+        // Keyboard stand-in for SELECT + D, so the favourites filter can be
+        // exercised without a hand on the pad.
+        if (!favPressed) {
+            in.fav = true;
+            favPressed = true;
+            favHoldTime = 0;
+        } else {
+            favHoldTime += dt;
+            if (favHoldTime > 0.18) {
+                in.fav = true;
+                favHoldTime = 0;
+            }
+        }
+        break;
+    }
     }
 }
 
@@ -753,6 +828,7 @@ static ControllerMap resolveControllerMap(const std::string& name, const Control
         // C A D B SELECT START; axis 0 is vertical with up positive and axis 1
         // horizontal with left positive, the opposite of SDL's convention.
         m.a = 1; m.b = 3; m.x = 0; m.y = 2;
+        m.d = 2;   // the D button is the one SELECT + D marks a favourite with
         m.select = 4; m.start = 5;
         m.axisX = 1; m.axisY = 0;
         m.invertX = 1; m.invertY = 1;
@@ -767,6 +843,7 @@ static ControllerMap resolveControllerMap(const std::string& name, const Control
     pick(over.b, m.b);
     pick(over.x, m.x);
     pick(over.y, m.y);
+    pick(over.d, m.d);
     pick(over.start, m.start);
     pick(over.select, m.select);
     pick(over.l1, m.l1);
@@ -1130,7 +1207,7 @@ static constexpr double kMenuDelay = 1e9;
 // hold) can be exercised headlessly. Fed into readGamepad as if the pad were
 // pressed.
 struct SyntheticPad {
-    bool up = false, down = false, left = false, right = false, select = false;
+    bool up = false, down = false, left = false, right = false, select = false, d = false;
 };
 
 // Select has two jobs: a quick tap opens/closes the View panel, a long hold is the
@@ -1150,13 +1227,13 @@ static InputFrame readGamepad(const GamepadState& gp, double dt,
                               const SyntheticPad& synth = SyntheticPad()) {
     InputFrame in;
     if (!gp.pad && !gp.js &&
-        !synth.up && !synth.down && !synth.left && !synth.right && !synth.select)
+        !synth.up && !synth.down && !synth.left && !synth.right && !synth.select && !synth.d)
         return in;
     static bool debugTrace = getenv("LAUNCHER_DEBUG") != nullptr;
 
     static RepeatState rUp, rDown, rLeft, rRight, rSelect, rBack, rCycle, rLast,
                        rMenu, rFirst, rPageL, rPageR, rVolUp, rVolDown,
-                       rBriLeft, rBriRight;
+                       rBriLeft, rBriRight, rFav;
 
     auto trigger = [&](bool held, RepeatState& st, double delay) {
         return edgeOrRepeat(held, st.pressed, st.hold, dt, delay);
@@ -1169,29 +1246,45 @@ static InputFrame readGamepad(const GamepadState& gp, double dt,
     };
 
     bool up = false, down = false, left = false, right = false, selectHeld = false;
+    bool dHeld = gp.pad ? mapped(SDL_CONTROLLER_BUTTON_Y) : raw(gp.map.d >= 0 ? gp.map.d : gp.map.y);
     padHeld(gp, up, down, left, right, selectHeld);
     up = up || synth.up;
     down = down || synth.down;
     left = left || synth.left;
     right = right || synth.right;
     selectHeld = selectHeld || synth.select;
-    if (debugTrace && (synth.select || synth.up || synth.down || synth.left || synth.right))
-        std::fprintf(stderr, "synth pad at frame %d: sel=%d up=%d down=%d left=%d right=%d\n",
-                     (int)SDL_GetTicks(), synth.select, synth.up, synth.down, synth.left, synth.right);
+    dHeld = dHeld || synth.d;
+    if (debugTrace && (synth.select || synth.up || synth.down || synth.left || synth.right || synth.d))
+        std::fprintf(stderr, "synth pad at frame %d: sel=%d d=%d up=%d down=%d left=%d right=%d\n",
+                     (int)SDL_GetTicks(), synth.select, synth.d, synth.up, synth.down, synth.left, synth.right);
 
-    if (trigger(up, rUp, kRepeatDelay)) in.dy -= 1;
-    if (trigger(down, rDown, kRepeatDelay)) in.dy += 1;
-    if (trigger(left, rLeft, kRepeatDelay)) in.dx -= 1;
-    if (trigger(right, rRight, kRepeatDelay)) in.dx += 1;
+    // While Select is held it is the modifier for the level shortcuts, so the
+    // d-pad belongs to them: up/down/left/right must not also move the selection
+    // or scroll an open panel on the same frames. The View-panel tap-vs-hold
+    // decision below is made on release.
+    if (!selectHeld) {
+        if (trigger(up, rUp, kRepeatDelay)) in.dy -= 1;
+        if (trigger(down, rDown, kRepeatDelay)) in.dy += 1;
+        if (trigger(left, rLeft, kRepeatDelay)) in.dx -= 1;
+        if (trigger(right, rRight, kRepeatDelay)) in.dx += 1;
+    }
 
     // select + d-pad up/down is the global volume shortcut, and select + d-pad
     // left/right the backlight shortcut. When either fires, Select must not also
-    // toggle the View panel and the d-pad must not move the selection: the level
-    // change consumes the frame.
-    if (selectHeld && up)   in.volUp   = trigger(up, rVolUp, kRepeatDelay);
-    if (selectHeld && down) in.volDown = trigger(down, rVolDown, kRepeatDelay);
-    if (selectHeld && left)  in.briDown = trigger(left, rBriLeft, kRepeatDelay);
-    if (selectHeld && right) in.briUp   = trigger(right, rBriRight, kRepeatDelay);
+    // toggle the View panel: the level change consumes the frame.
+    // The shortcut states are always evaluated, never only while the pair is
+    // down. Releasing either key has to clear the edge tracker, otherwise a
+    // second SELECT + key press in the same session would look like a held key
+    // and only repeat after the delay instead of firing on the tap.
+    bool favHeld = selectHeld && dHeld;
+    in.volUp   = trigger(selectHeld && up,    rVolUp,   kRepeatDelay);
+    in.volDown = trigger(selectHeld && down,  rVolDown, kRepeatDelay);
+    in.briDown = trigger(selectHeld && left,  rBriLeft, kRepeatDelay);
+    in.briUp   = trigger(selectHeld && right, rBriRight, kRepeatDelay);
+    // select + D marks the title under the cursor as a favourite. D on its own is
+    // still the jump-to-last button, so the combination has to consume both. The
+    // toggle is edge-only: holding the pair down must not flicker the mark.
+    in.fav = trigger(favHeld, rFav, kMenuDelay);
 
     // Select: a short tap opens/closes the View panel; a long hold is the modifier
     // for the volume and backlight shortcuts, so it must not touch the panel. The
@@ -1204,7 +1297,7 @@ static InputFrame readGamepad(const GamepadState& gp, double dt,
         } else {
             gSelectTap.hold += dt;
         }
-        if (in.volUp || in.volDown || in.briUp || in.briDown) gSelectTap.usedAsHotkey = true;
+        if (in.volUp || in.volDown || in.briUp || in.briDown || in.fav) gSelectTap.usedAsHotkey = true;
     } else if (gSelectTap.down) {
         if (gSelectTap.hold < kSelectTapMax && !gSelectTap.usedAsHotkey) in.viewMenu = true;
         if (getenv("LAUNCHER_DEBUG"))
@@ -1251,6 +1344,10 @@ static InputFrame readGamepad(const GamepadState& gp, double dt,
         in.viewMenu = false;
         in.dx = 0;
     }
+    if (in.fav) {
+        in.viewMenu = false;
+        in.end_ = false;      // D is held too; the favourite toggle wins over jump-to-last
+    }
 
     if (debugTrace && gp.raw) traceRawButtons(gp.js);
     return in;
@@ -1273,6 +1370,7 @@ static InputFrame combine(const InputFrame& kb, const InputFrame& gp) {
     in.volDown = in.volDown || gp.volDown;
     in.briUp = in.briUp || gp.briUp;
     in.briDown = in.briDown || gp.briDown;
+    in.fav = in.fav || gp.fav;
     return in;
 }
 
@@ -1728,11 +1826,14 @@ struct Selection {
     int gridCol = 0;
     int gridRow = 0;
     int view = -1;      // 0 = strip, 1 = grid, 2 = list (-1 = never opened)
+    int fav = 0;        // 0 = show every title, 1 = only the marked favourites
 };
 struct AppState {
     enum class Mode { Systems, RomList } mode = Mode::Systems;
     std::vector<std::string> systems;      // directory names in romsDir
-    std::vector<std::string> roms;         // rom files in selected system
+    std::vector<std::string> roms;         // rom files on screen (see allRoms)
+    std::vector<std::string> allRoms;      // every rom of the open system, unfiltered
+    std::unordered_set<std::string> favs;  // "system|rom" for each marked title
     int idx = 0;                           // current selection index
     int sysIdx = 0;                        // index into systems vector (restored on back)
 
@@ -1788,6 +1889,16 @@ struct AppState {
     std::string notice;
     float noticeTime = 0.0f;
     int noticeColor = 0xE0705E;   // red for failures, the highlight colour for the mixer
+    // Level notification (knulli-overlay style card). kind: 0 = nothing showing,
+    // 1 = volume, 2 = brightness. levelTime counts down the card's remaining life
+    // and is refreshed by every press, so a run of steps keeps one card lit;
+    // levelAge is how long that same card has been continuously on screen, which
+    // is what the fade-in uses (re-pressing must not restart it).
+    int levelKind = 0;
+    int levelValue = 0;
+    bool levelMuted = false;
+    float levelTime = 0.0f;
+    float levelAge = 0.0f;
 
     std::string curSystem;                 // selected system name
     std::string baseDir;                   // path to roms dir
@@ -1849,7 +1960,7 @@ static bool isHackOf(const std::string& stem, const AppState& st, const AppConfi
     if (stem.size() < 2 || std::tolower((unsigned char)stem.back()) != 'h') return false;
     std::string base = lower(stem.substr(0, stem.size() - 1));
     if (base.empty()) return false;
-    for (const auto& r : st.roms) {
+    for (const auto& r : st.allRoms.empty() ? st.roms : st.allRoms) {
         if (lower(pathStem(r)) == base) return true;
     }
     return resolveRomName(base, cfg.baseDir) != base;
@@ -2425,6 +2536,43 @@ static void drawFilledCircle(UI& ui, int cx, int cy, int r, Col c) {
     }
 }
 
+// Five-pointed star, the badge a title gets when it is marked with SELECT + D.
+// Filled by scanline: only the marked tiles are drawn, so the cost is a handful
+// of thin rects per marked tile per frame.
+static void drawStar(UI& ui, int cx, int cy, int r, Col c) {
+    if (r < 2) return;
+    double pts[10][2];
+    for (int i = 0; i < 10; i++) {
+        double a = -1.5707963267948966 + i * 0.6283185307179586;   // point up, 36 deg steps
+        double rad = (i % 2 == 0) ? (double)r : r * 0.382;
+        pts[i][0] = cx + rad * std::cos(a);
+        pts[i][1] = cy + rad * std::sin(a);
+    }
+    for (int y = cy - r; y <= cy + r; y++) {
+        double sy = y + 0.5;
+        double xs[10];
+        int n = 0;
+        for (int i = 0; i < 10; i++) {
+            int j = (i + 1) % 10;
+            double y0 = pts[i][1], y1 = pts[j][1];
+            if ((y0 <= sy) == (y1 <= sy)) continue;
+            double t = (sy - y0) / (y1 - y0);
+            xs[n++] = pts[i][0] + t * (pts[j][0] - pts[i][0]);
+        }
+        for (int i = 1; i < n; i++) {          // n <= 10: a small insertion sort beats std::sort
+            double v = xs[i];
+            int j = i - 1;
+            while (j >= 0 && xs[j] > v) { xs[j + 1] = xs[j]; --j; }
+            xs[j + 1] = v;
+        }
+        for (int i = 0; i + 1 < n; i += 2) {
+            int x0 = (int)std::floor(xs[i] + 0.5);
+            int x1 = (int)std::floor(xs[i + 1] - 0.5);
+            if (x0 <= x1) ui.rect(x0, y, x1 - x0 + 1, 1, c);
+        }
+    }
+}
+
 // Wi-Fi glyph: a circle plus two arcs. SDL has no arc primitive, so the arcs are
 // short straight segments sampled around the circle.
 static void drawWifiGlyph(UI& ui, int x, int y, int w, int h, Col c) {
@@ -2535,6 +2683,194 @@ static void drawBatteryGlyph(UI& ui, int x, int y, int w, int h, int percent, Co
     int fillW = std::max(1, (int)((double)maxFillW * percent / 100.0 + 0.5));
     int fillH = std::max(1, h - 2 * inset);
     drawRoundedFill(ui, x + inset, y + inset, fillW, fillH, fill);
+}
+
+// ---------------------------------------------------------------- level card
+// knulli-overlay's volume/brightness notification: a rounded card with an icon,
+// segment bars that fill from the bottom, and the value as a percentage. The
+// proportions are the overlay's own (ov_layout.c), so the panel reads the same
+// here as it does in knulli-overlay; the ink is the launcher's accent/hint
+// colour and the card is the launcher's card colour.
+
+static const double kCardAspect = 71.0 / 145.0;   // width / height
+static const double kCardH = 0.255;               // of sqrt(w * h)
+static const double kCardMaxH = 0.45;
+static const double kCardMaxW = 0.22;
+static const double kCardRadius = 0.085;          // of panel width
+static const double kCardBorder = 0.014;          // of panel width
+static const double kEdgeMix = 0.62;              // hairline: ink pulled to card
+static const double kIconW = 0.338, kIconH = 0.131, kIconTop = 0.028;
+static const double kBarX = 0.099, kBarW = 0.803, kBarTop = 0.172;
+static const double kBarH = 0.090, kBarStep = 0.128;
+static const double kTextCap = 0.131, kTextBottom = 0.945, kTextMaxW = 0.78;
+
+// A rectangle with rounded corners, one row at a time: the corners are cut by
+// the distance from the nearest horizontal edge, so there is no straight edge
+// framing them.
+static void roundedSpan(UI& ui, int x, int y, int w, int h, int r, Col c) {
+    if (w <= 0 || h <= 0) return;
+    r = std::min(r, std::min(w, h) / 2);
+    for (int row = 0; row < h; row++) {
+        int t = std::min(row, h - 1 - row);
+        int inset = 0;
+        if (r > 1 && t < r) {
+            double d = (double)(r - 1 - t);
+            inset = r - (int)std::sqrt(std::max(0.0, (double)r * r - d * d));
+        }
+        int x0 = x + inset;
+        int x1 = x + w - 1 - inset;
+        if (x0 <= x1) ui.line(x0, y + row, x1, y + row, c);
+    }
+}
+
+// Speaker cone with two sound waves, the shape the overlay's glyph atlas uses.
+// The glyph is stretched to the icon box (the mockup's icon is wider than the
+// atlas cell), which is what makes it read at these sizes.
+static void drawSpeakerGlyph(UI& ui, int cx, int cy, int w, int h, Col ink) {
+    const double ux = (double)w / 36.0;   // the glyph's ink spans 36x44 cell units
+    const double uy = (double)h / 44.0;
+    int x0 = cx - w / 2, y0 = cy - h / 2;
+    auto UX = [&](double u) { return x0 + (int)((u - 2.0) * ux + 0.5); };
+    auto UY = [&](double u) { return y0 + (int)((u - 6.0) * uy + 0.5); };
+    int stroke = std::max(1, (int)(4.0 * uy + 0.5));
+
+    ui.rect(UX(2), UY(20), std::max(1, UX(9) - UX(2)), std::max(1, UY(36) - UY(20) + 1), ink);
+    for (int yy = UY(8); yy <= UY(48); yy++) {
+        double u = (yy - y0) / uy + 6.0;
+        double lx = (u <= 28.0) ? 9.0 + 13.0 * (28.0 - u) / 20.0
+                                : 9.0 + 13.0 * (u - 28.0) / 20.0;
+        int xa = UX(lx), xb = UX(22.0);
+        if (xa <= xb) ui.line(xa, yy, xb, yy, ink);
+    }
+    for (double radius : {10.0, 20.0}) {
+        int px = 0, py = 0;
+        bool first = true;
+        for (int deg = -52; deg <= 52; deg += 6) {
+            double a = deg * 3.141592653589793 / 180.0;
+            int X = UX(16.0 + radius * std::cos(a));
+            int Y = UY(28.0 + radius * std::sin(a));
+            if (!first) drawThickLine(ui, px, py, X, Y, ink, stroke);
+            px = X; py = Y; first = false;
+        }
+    }
+}
+
+// Sun disc with eight rays (brightness).
+static void drawSunGlyph(UI& ui, int cx, int cy, int w, int h, Col ink) {
+    const double ux = (double)w / 51.0, uy = (double)h / 51.0;
+    int rx = std::max(2, (int)(11.0 * ux + 0.5));
+    int ry = std::max(2, (int)(11.0 * uy + 0.5));
+    int stroke = std::max(1, (int)(4.0 * uy + 0.5));
+    for (int dy = -ry; dy <= ry; dy++) {
+        double t = 1.0 - (double)dy * dy / ((double)ry * ry);
+        int dx = (int)std::floor(std::sqrt(std::max(0.0, t) * (double)rx * rx) + 0.5);
+        ui.line(cx - dx, cy + dy, cx - dx + stroke - 1, cy + dy, ink);
+        ui.line(cx + dx - stroke + 1, cy + dy, cx + dx, cy + dy, ink);
+    }
+    for (int i = 0; i < 8; i++) {
+        double a = i * 3.141592653589793 / 4.0;
+        drawThickLine(ui, cx + (int)(16.0 * ux * std::cos(a) + 0.5),
+                      cy + (int)(16.0 * uy * std::sin(a) + 0.5),
+                      cx + (int)(25.0 * ux * std::cos(a) + 0.5),
+                      cy + (int)(25.0 * uy * std::sin(a) + 0.5), ink, stroke);
+    }
+}
+
+static void showLevelPanel(AppState& st, const AppConfig& cfg, int kind, int value, bool muted) {
+    if (!cfg.levelPanel) {   // the old one-line flash in the hint bar
+        st.notice = (kind == 1 ? "VOLUME " : "BRIGHTNESS ") + std::to_string(value) + "%";
+        st.noticeColor = (int)cfg.highlightColor;
+        st.noticeTime = cfg.levelDuration;
+        st.levelKind = 0;
+        return;
+    }
+    // Refreshing an already visible card only extends its life: the fade-in is
+    // driven by levelAge, not by the refresh, so holding the hotkey steps the
+    // bars up without blinking the card on every press. It goes away levelDuration
+    // seconds after the last press.
+    if (st.levelTime <= 0.0f) st.levelAge = 0.0f;
+    st.levelKind = kind;
+    st.levelValue = value;
+    st.levelMuted = muted;
+    st.levelTime = cfg.levelDuration;
+}
+
+// Draws the card and ages it. Called after the menu and the view panel so the
+// notification sits on top of them: the mixer and the backlight can be changed
+// from any screen, including while a panel is open.
+static void drawLevelPanel(UI& ui, const AppConfig& cfg, AppState& st, int W, int H, double dt) {
+    if (!cfg.levelPanel || st.levelKind <= 0 || st.levelTime <= 0.0f) return;
+    st.levelTime -= (float)dt;
+    st.levelAge += (float)dt;
+    float left = std::max(0.0f, st.levelTime);
+    // The fade-in uses how long the card has been up, so refreshing it with another
+    // press does not blink it. The fade-out starts levelDuration - kLevelFadeOut
+    // seconds after the last press: while the keys keep coming the card stays solid.
+    float out = std::min(0.5f, cfg.levelDuration);
+    float fade = std::min(1.0f, st.levelAge / 0.18f) * std::min(1.0f, left / out);
+    if (fade <= 0.0f) return;
+    Uint8 inkA = (Uint8)(255.0f * fade);
+
+    double ph = std::sqrt((double)W * (double)H) * kCardH * cfg.levelScale;
+    ph = std::min(ph, (double)H * kCardMaxH * cfg.levelScale);
+    double pw = ph * kCardAspect;
+    if (pw > (double)W * kCardMaxW * cfg.levelScale) {
+        pw = (double)W * kCardMaxW * cfg.levelScale;
+        ph = pw / kCardAspect;
+    }
+    int pwI = std::max(24, (int)(pw + 0.5));
+    int phI = std::max(24, (int)(ph + 0.5));
+
+    int padX = (int)(W * 0.02f);
+    int padY = (int)(H * 0.02f);
+    int statusFont = fontPx(cfg, 0.030, cfg.chromeScale);
+    int x = W - padX - pwI;
+    int y = std::min(padY + ui.textH(statusFont, Face::BODY) + (int)(H * 0.018f),
+                     H - phI - (int)(H * 0.02f));
+
+    int ar = (int)((cfg.highlightColor >> 16) & 0xff);
+    int ag = (int)((cfg.highlightColor >> 8) & 0xff);
+    int ab = (int)(cfg.highlightColor & 0xff);
+    const int cr = 0x1A, cg = 0x23, cb = 0x2E;      // the launcher's card colour
+    Col ink = hex(cfg.highlightColor, inkA);
+    Col card = hex(0x1A232E, (Uint8)(235.0f * fade));
+    Col edge = Col{(Uint8)(ar + (cr - ar) * kEdgeMix),
+                   (Uint8)(ag + (cg - ag) * kEdgeMix),
+                   (Uint8)(ab + (cb - ab) * kEdgeMix), inkA};
+
+    int radius = std::max(1, (int)(pwI * kCardRadius + 0.5));
+    int border = std::max(1, (int)(pwI * kCardBorder + 0.5));
+    roundedSpan(ui, x, y, pwI, phI, radius, edge);
+    roundedSpan(ui, x + border, y + border, pwI - 2 * border, phI - 2 * border,
+                std::max(0, radius - border), card);
+
+    int iw = std::max(6, (int)(pwI * kIconW + 0.5));
+    int ih = std::max(6, (int)(phI * kIconH + 0.5));
+    int iconY = y + (int)(phI * kIconTop + 0.5) + (int)((phI * kIconH - ih) * 0.5f);
+    if (st.levelKind == 2) drawSunGlyph(ui, x + pwI / 2, iconY + ih / 2, iw, ih, ink);
+    else drawSpeakerGlyph(ui, x + pwI / 2, iconY + ih / 2, iw, ih, ink);
+
+    int segments = clampi(cfg.levelSegments, 1, 12);
+    int filled = 0;
+    if (st.levelValue > 0 && !st.levelMuted)
+        filled = clampi((st.levelValue * segments + 50) / 100, 1, segments);
+    int bx = x + (int)(pwI * kBarX + 0.5);
+    int bw = std::max(2, (int)(pwI * kBarW + 0.5));
+    int bh = std::max(2, (int)(phI * kBarH + 0.5));
+    int step = std::max(bh + 1, (int)(phI * kBarStep + 0.5));
+    for (int i = 0; i < segments; i++) {
+        int by = y + (int)(phI * kBarTop + 0.5) + step * i;
+        if (segments - 1 - i < filled) ui.rect(bx, by, bw, bh, ink);
+        else ui.frame(bx, by, bw, bh, edge, 1);
+    }
+
+    std::string text = std::to_string(st.levelValue) + " %";
+    int cap = std::max(8, (int)(phI * kTextCap + 0.5));
+    double room = pwI * kTextMaxW;
+    int tw = ui.textW(text, cap, Face::DISPLAY);
+    if (tw > room) cap = std::max(8, (int)((double)cap * room / (double)tw));
+    int ty = y + (int)(phI * kTextBottom + 0.5) - ui.textH(cap, Face::DISPLAY);
+    ui.text(x + pwI / 2, ty, text, cap, ink, Face::DISPLAY, Align::CENTER);
 }
 
 // Name of the layout currently in use. Shown in the header and in the debug
@@ -2791,9 +3127,10 @@ static void rememberSelection(AppState& st) {
     if (st.curSystem.empty() || st.roms.empty()) return;
     Selection& s = st.selBySystem[st.curSystem];
     int view = st.gridView ? 1 : (st.horizontalView ? 0 : 2);
+    int fav = viewSettings(st).fav;
     if (s.idx == st.idx && s.scrollX == st.scrollX && s.scrollY == st.scrollY &&
         s.hSelected == st.hSelected && s.gridCol == st.gridCol &&
-        s.gridRow == st.gridRow && s.view == view)
+        s.gridRow == st.gridRow && s.view == view && s.fav == fav)
         return;
     s.idx = st.idx;
     s.scrollX = st.scrollX;
@@ -2802,10 +3139,11 @@ static void rememberSelection(AppState& st) {
     s.gridCol = st.gridCol;
     s.gridRow = st.gridRow;
     s.view = view;
+    s.fav = fav;
     st.resumeDirty = true;
     if (getenv("LAUNCHER_DEBUG"))
-        std::fprintf(stderr, "sel: %s idx=%d scrollX=%d hSelected=%d view=%d\n",
-                     st.curSystem.c_str(), st.idx, st.scrollX, st.hSelected, view);
+        std::fprintf(stderr, "sel: %s idx=%d scrollX=%d hSelected=%d view=%d fav=%d\n",
+                     st.curSystem.c_str(), st.idx, st.scrollX, st.hSelected, view, fav);
 }
 
 static std::string resumePath(const AppConfig& cfg) {
@@ -2833,6 +3171,7 @@ static void saveResume(const AppConfig& cfg, const AppState& st) {
         f << "gridCol = " << kv.second.gridCol << "\n";
         f << "gridRow = " << kv.second.gridRow << "\n";
         f << "view = " << kv.second.view << "\n";
+        f << "fav = " << kv.second.fav << "\n";
     }
     f.flush();
     f.close();
@@ -2859,6 +3198,7 @@ static void loadResume(const AppConfig& cfg, AppState& st) {
         s.gridCol = intField(kv.second, "gridCol", 0);
         s.gridRow = intField(kv.second, "gridRow", 0);
         s.view = intField(kv.second, "view", -1);
+        s.fav = intField(kv.second, "fav", 0);
     }
     auto r = ini.find("resume");
     if (r != ini.end()) {
@@ -2902,6 +3242,110 @@ static void gotoRomIndex(AppState& st, const AppConfig& cfg, int idx) {
     st.marquee.timer = 0;
     st.marquee.state = AppState::Marquee::State::Waiting;
     st.marquee.lastIdx = -1;
+}
+
+// ---------------------------------------------------------- favourites
+//
+// Titles the player marks with SELECT + D. They live in favorites.ini under the
+// app directory: one [system] section per system, one rom per line, written with
+// the same .new + rename dance as resume.ini because exFAT cannot replace a file
+// in place. Which titles the list shows (all or only the marked ones) is a per
+// system setting that travels in resume.ini with the rest of that system's view
+// state, so a reboot comes back to the same filter.
+static std::string favoritesPath(const AppConfig& cfg) {
+    return joinPath(cfg.baseDir, "favorites.ini");
+}
+
+static std::string favKey(const std::string& system, const std::string& rom) {
+    return system + "|" + rom;
+}
+
+static void loadFavorites(const AppConfig& cfg, AppState& st) {
+    auto ini = parseIni(favoritesPath(cfg));
+    for (const auto& kv : ini) {
+        for (const auto& p : kv.second) {
+            if (p.second == "0" || p.second == "false") continue;
+            st.favs.insert(favKey(kv.first, p.first));
+        }
+    }
+    if (getenv("LAUNCHER_DEBUG"))
+        std::fprintf(stderr, "favorites: %d titles\n", (int)st.favs.size());
+}
+
+static void saveFavorites(const AppConfig& cfg, const AppState& st) {
+    std::unordered_map<std::string, std::vector<std::string>> bySystem;
+    for (const auto& key : st.favs) {
+        size_t bar = key.find('|');
+        if (bar == std::string::npos) continue;
+        bySystem[key.substr(0, bar)].push_back(key.substr(bar + 1));
+    }
+    std::string path = favoritesPath(cfg);
+    std::string tmp = path + ".new";
+    std::ofstream f(tmp);
+    if (!f) return;
+    f << "# Titles marked favourite with SELECT + D. One [system] section per\n"
+      << "# system, one rom per line.\n";
+    for (auto& kv : bySystem) {
+        std::sort(kv.second.begin(), kv.second.end());
+        f << "[" << kv.first << "]\n";
+        for (const auto& rom : kv.second) f << rom << " = 1\n";
+    }
+    f.flush();
+    f.close();
+    if (rename(tmp.c_str(), path.c_str()) != 0) remove(tmp.c_str());
+}
+
+static bool isFavorite(const AppState& st, const std::string& rom) {
+    return st.favs.count(favKey(st.curSystem, rom)) > 0;
+}
+
+static int favoriteCount(const AppState& st, const std::string& system) {
+    int n = 0;
+    for (const auto& key : st.favs)
+        if (key.compare(0, system.size(), system) == 0 && key[system.size()] == '|') ++n;
+    return n;
+}
+
+// Rebuild the list on screen from the system's full rom list, keeping the title
+// under the cursor where the filter still shows it. st.roms is what every view
+// draws and navigates, so the filter has to be applied here and nowhere else.
+static void applyRomFilter(const AppConfig& cfg, AppState& st) {
+    if (st.mode != AppState::Mode::RomList) return;
+    const std::string keep = (st.idx >= 0 && st.idx < (int)st.roms.size()) ? st.roms[st.idx] : "";
+    const bool favOnly = viewSettings(st).fav > 0;
+    st.roms.clear();
+    for (const auto& r : st.allRoms)
+        if (!favOnly || isFavorite(st, r)) st.roms.push_back(r);
+    int idx = 0;
+    if (!keep.empty()) {
+        for (int i = 0; i < (int)st.roms.size(); ++i)
+            if (st.roms[i] == keep) { idx = i; break; }
+    }
+    gotoRomIndex(st, cfg, idx);
+    if (getenv("LAUNCHER_DEBUG"))
+        std::fprintf(stderr, "filter %s favOnly=%d -> %d of %d titles\n",
+                     st.curSystem.c_str(), favOnly ? 1 : 0, (int)st.roms.size(),
+                     (int)st.allRoms.size());
+}
+
+// SELECT + D on the highlighted title: mark it, or mark it no more.
+static void toggleFavorite(const AppConfig& cfg, AppState& st) {
+    if (st.mode != AppState::Mode::RomList || st.roms.empty() ||
+        st.idx < 0 || st.idx >= (int)st.roms.size())
+        return;
+    const std::string rom = st.roms[st.idx];
+    std::string key = favKey(st.curSystem, rom);
+    bool on;
+    if (st.favs.erase(key)) on = false;
+    else { st.favs.insert(key); on = true; }
+    st.notice = romLabel(st, rom, cfg) + (on ? " marked favourite" : " unmarked");
+    st.noticeColor = (int)cfg.highlightColor;
+    st.noticeTime = 3.0f;
+    saveFavorites(cfg, st);
+    applyRomFilter(cfg, st);
+    if (getenv("LAUNCHER_DEBUG"))
+        std::fprintf(stderr, "fav: %s %s -> %s (%d marked)\n", st.curSystem.c_str(),
+                     rom.c_str(), on ? "on" : "off", favoriteCount(st, st.curSystem));
 }
 
 // Snapshot of the layout the screen in front of the player is actually using, so
@@ -2950,6 +3394,10 @@ static ViewSettings effectiveViewSettings(const AppConfig& cfg, AppState& st, UI
             for (int i = 0; i < (int)v.coreNames.size(); i++)
                 if (v.coreNames[i] == st.curSysConfig->core) { v.core = i; break; }
         }
+
+        // The SHOW row shows how many titles this system has marked, so the panel
+        // can say "FAVOURITES (3)" instead of an empty list.
+        v.favCount = favoriteCount(st, st.curSystem);
     }
     return v;
 }
@@ -2959,7 +3407,12 @@ static ViewSettings effectiveViewSettings(const AppConfig& cfg, AppState& st, UI
 static void applyViewSettings(AppConfig& cfg, AppState& st, const ViewSettings& v) {
     ViewSettings vs = v;
     vs.set = true;              // an explicit choice, unlike a layout measurement
+    int oldFav = viewSettings(st).fav;
     viewSettings(st) = vs;
+    // Changing SHOW re-lists the roms, so it has to happen before the layout
+    // below re-centres the selection in the (possibly shorter) list.
+    if (st.mode == AppState::Mode::RomList && vs.fav != oldFav)
+        applyRomFilter(cfg, st);
     if (st.mode == AppState::Mode::Systems) {
         st.systemsGrid = (v.mode == 1);
         if (st.systemsGrid) setSystemsGridPos(st, cfg, st.idx);
@@ -3056,6 +3509,53 @@ static std::string systemTileLabel(const AppConfig& cfg, const std::string& name
 // Everything configgen needs for the rom under the cursor: the system folder
 // name it knows, the absolute rom path, the gamelist label and the cover the
 // in-game HUD can show.
+// ------------------------------------------------ RetroArch factory settings
+//
+// config.ini can carry RetroArch defaults in [core.<core>] and [system.<system>]
+// sections; the system section wins over the core one. Just before a game starts
+// the launcher writes the merged set to a file on /tmp and passes it with
+// --appendconfig. RetroArch applies the appendconfig after retroarch.cfg and
+// *under* the override files it stacks on top (config/<library>/<core>.cfg,
+// <rom folder>.cfg, <rom>.cfg), so these are genuinely the factory layer: a
+// payload update can change them without touching anything the player saved in
+// the in-game menu.
+static std::string raOverrideText(const AppConfig& cfg, const GameInfo& g) {
+    std::unordered_map<std::string, std::string> merged;
+    auto core = cfg.raCoreCfg.find(g.core);
+    if (core != cfg.raCoreCfg.end())
+        for (const auto& kv : core->second) merged[kv.first] = kv.second;
+    auto sys = cfg.raSystemCfg.find(g.system);
+    if (sys != cfg.raSystemCfg.end())
+        for (const auto& kv : sys->second) merged[kv.first] = kv.second;
+    if (merged.empty()) return "";
+
+    std::vector<std::string> keys;
+    keys.reserve(merged.size());
+    for (const auto& kv : merged) keys.push_back(kv.first);
+    std::sort(keys.begin(), keys.end());   // stable file, so relaunches differ little
+
+    std::string out;
+    out += "# RetroArch defaults for " + g.system + " with core " + g.core + "\n";
+    out += "# written by the launcher from config.ini; the in-game menu saves its\n";
+    out += "# own settings on top of these.\n";
+    for (const auto& k : keys)
+        out += k + " = \"" + merged[k] + "\"\n";
+    return out;
+}
+
+// Returns the --appendconfig path for this launch, or "" when there is nothing
+// to seed. /tmp is tmpfs inside the chroot, so this costs no card writes.
+static std::string raOverrideFile(const AppConfig& cfg, const GameInfo& g) {
+    if (cfg.launch.overrideFile.empty()) return "";
+    std::string text = raOverrideText(cfg, g);
+    if (text.empty()) return "";
+    std::ofstream f(cfg.launch.overrideFile);
+    if (!f) return "";
+    f << text;
+    f.flush();
+    return cfg.launch.overrideFile;
+}
+
 static GameInfo buildGameInfo(const AppConfig& cfg, const AppState& st) {
     GameInfo gi;
     const std::string rom = st.roms[st.idx];
@@ -3083,6 +3583,9 @@ static GameInfo buildGameInfo(const AppConfig& cfg, const AppState& st) {
         gi.core = st.curSysConfig->core;
         gi.command = st.curSysConfig->command;
     }
+    // RetroArch factory settings for this core/system (config.ini [core.*] and
+    // [system.*]); empty when the emulator is not RetroArch or nothing is set.
+    gi.appendConfig = raOverrideFile(cfg, gi);
     return gi;
 }
 
@@ -3115,46 +3618,107 @@ static void drawLaunchPanel(UI& ui, const AppConfig& cfg, const GameInfo& g) {
            clampi(fontPx(cfg, 0.02, cfg.chromeScale), 8, 14), hex(0x93a3b4, 150), Face::BODY, Align::CENTER);
 }
 
+// Where the hint band starts, in logical pixels. Shared by the shade and the rule
+// line so the two always agree.
+static int hintShadeTop(const AppConfig& cfg, UI& ui) {
+    int font = clampi(fontPx(cfg, 0.024, cfg.chromeScale), 10, 20);
+    int textH = ui.textH(font, Face::BODY);
+    int y = cfg.logicalH - textH - clampi((int)(cfg.logicalH * 0.018f), 6, 14);
+    int ruleY = y - clampi((int)(cfg.logicalH * 0.02f), 6, 12);
+    return ruleY - clampi((int)(cfg.logicalH * 0.055f), 12, 30);
+}
+
+// Borderless dark band under the hint bar. The lower half of the band is at full
+// opacity and the upper half fades to nothing with a cosine curve (zero slope at
+// both ends), so there is no edge anywhere: the backdrop just fades into the bar.
+// The band is the full width of the view, so the only "edges" are the bezel.
+static void drawHintShade(UI& ui, const AppConfig& cfg, int top, int W, int H) {
+    if (!cfg.hintShade || cfg.hintShadeAlpha <= 0 || top >= H) return;
+    if (top < 0) top = 0;
+    static const double kPi = 3.141592653589793;
+    int rows = H - top;
+    int solid = rows / 2;          // rows nearest the bottom keep full opacity
+    int ramp = rows - solid;
+    Uint8 full = (Uint8)cfg.hintShadeAlpha;
+    for (int i = 0; i < rows; i++) {
+        int fromBottom = rows - 1 - i;
+        Uint8 a = full;
+        if (fromBottom >= ramp) {
+            double u = double(fromBottom - ramp) / double(ramp > 0 ? ramp : 1);
+            a = (Uint8)(full * (1.0 + std::cos(kPi * u)) * 0.5 + 0.5);
+        }
+        if (a) ui.rect(0, top + i, W, 1, Col{0, 0, 0, a});
+    }
+}
+
 // Controller hint bar along the bottom of every view, in the same style as the
 // menu footer: the key in the accent colour, then what it does.
 static void drawKeyHints(UI& ui, const AppConfig& cfg, const AppState& st, int W, int H) {
-    // The menu and the view panel each carry their own footer hint.
-    if (!cfg.showHints || st.menu.isVisible() || st.view.isVisible()) return;
+    // The bar is drawn even while the menu or the view panel is open: those panels
+    // are opaque and full height, so it simply sits behind them. Hiding it here is
+    // what made it blink out on the frame the panel starts sliding in.
+    if (!cfg.showHints) return;
     struct Hint { const char* key; const char* action; };
+    // Keys the onboard pad actually has: no L1/R1 or L2/R2 triggers, so the bar
+    // lists the d-pad, the four face buttons and Select as a modifier. Short
+    // wording keeps every hint on one line on a 320x240 panel.
     static const Hint sysHints[] = {
-        {"DPAD", "NAVIGATE"}, {"A", "ENTER"}, {"SELECT", "VIEW"}, {"START", "MENU"},
-        {"L1/R1", "PAGE"}, {"L2/R2", "FIRST/LAST"}};
+        {"DPAD", "NAV"}, {"A", "ENTER"}, {"SEL", "VIEW"}, {"START", "MENU"}};
     static const Hint romHints[] = {
-        {"DPAD", "NAVIGATE"}, {"A", "PLAY"}, {"B", "BACK"}, {"SELECT", "VIEW"},
-        {"START", "MENU"}, {"L1/R1", "PAGE"}, {"L2/R2", "FIRST/LAST"}};
+        {"DPAD", "NAV"}, {"A", "PLAY"}, {"B", "BACK"}, {"SEL", "VIEW"},
+        {"SEL+D", "FAV"}, {"START", "MENU"}};
     const Hint* hints = st.mode == AppState::Mode::Systems ? sysHints : romHints;
     size_t n = st.mode == AppState::Mode::Systems ? sizeof(sysHints) / sizeof(sysHints[0])
                                                  : sizeof(romHints) / sizeof(romHints[0]);
     int font = clampi(fontPx(cfg, 0.024, cfg.chromeScale), 10, 20);
     int padX = (int)(cfg.logicalW * 0.02f);
-    // Shrinking the bar until every hint fits means raising the text scale does
-    // not silently drop the last keys.
-    auto barFits = [&](int f) {
+    const int gap = 12;                      // space between two hint pairs
+    const int avail = W - 2 * padX;
+    // Width of the bar from hint `from` up to (not including) `to`.
+    auto lineW = [&](int f, size_t from, size_t to) {
         int total = 0;
-        for (size_t i = 0; i < n; i++)
-            total += ui.textW(hints[i].key, f, Face::BODY) + ui.textW(hints[i].action, f, Face::BODY) + 20;
-        return total - 20 <= W - 2 * padX;
+        for (size_t i = from; i < to; i++)
+            total += ui.textW(hints[i].key, f, Face::BODY) +
+                     ui.textW(hints[i].action, f, Face::BODY) + gap;
+        return total - gap;
     };
-    while (font > 9 && !barFits(font)) --font;
+    // Shrinking the bar until every hint fits means raising the text scale does
+    // not silently drop the last keys. Only if even the smallest type runs out of
+    // width do the hints wrap onto a second line inside the band.
+    while (font > 9 && lineW(font, 0, n) > avail) --font;
+    bool wrap = lineW(font, 0, n) > avail;
+    size_t split = n;
+    if (wrap) {
+        for (size_t i = 1; i < n; i++)
+            if (lineW(font, 0, i) <= avail) split = i;
+        while (split > 1 && lineW(font, split, n) > avail) --split;
+    }
     int textH = ui.textH(font, Face::BODY);
     int y = H - textH - clampi((int)(cfg.logicalH * 0.018f), 6, 14);
     int ruleY = y - clampi((int)(cfg.logicalH * 0.02f), 6, 12);
-    ui.line(padX, ruleY, W - padX, ruleY, hex(0x9fb0c0, 60));
+    // The band itself is laid down with the background, so nothing drawn later is
+    // dimmed by it; only the old rule line is still needed here, and only when
+    // there is no band and the hints fit on one line.
+    if (!cfg.hintShade && !wrap)
+        ui.line(padX, ruleY, W - padX, ruleY, hex(0x9fb0c0, 60));
     const Col keyCol = hex(cfg.highlightColor, 210);
     const Col actCol = hex(0x9fb0c0, 160);
-    int x = padX;
-    for (size_t i = 0; i < n; i++) {
-        int kw = ui.textW(hints[i].key, font, Face::BODY);
-        int aw = ui.textW(hints[i].action, font, Face::BODY);
-        if (x + kw + aw + 8 > W - padX) break;  // no room: stop, keep the first hints
-        ui.text(x, y, hints[i].key, font, keyCol, Face::BODY, Align::LEFT);
-        ui.text(x + kw + 6, y, hints[i].action, font, actCol, Face::BODY, Align::LEFT);
-        x += kw + aw + 20;
+    auto drawLine = [&](size_t from, size_t to, int yy) {
+        int x = padX;
+        for (size_t i = from; i < to; i++) {
+            int kw = ui.textW(hints[i].key, font, Face::BODY);
+            int aw = ui.textW(hints[i].action, font, Face::BODY);
+            if (x + kw + aw + 8 > W - padX) break;  // no room: stop, keep the first hints
+            ui.text(x, yy, hints[i].key, font, keyCol, Face::BODY, Align::LEFT);
+            ui.text(x + kw + 6, yy, hints[i].action, font, actCol, Face::BODY, Align::LEFT);
+            x += kw + aw + gap;
+        }
+    };
+    if (wrap) {
+        drawLine(0, split, y - textH - 2);
+        drawLine(split, n, y);
+    } else {
+        drawLine(0, n, y);
     }
 }
 
@@ -3175,6 +3739,12 @@ static void drawUI(const AppConfig& cfg, AppState& st, UI& ui, double dt, const 
     } else {
         drawGradient(ui.getRenderer(), W, H, hex(0x1a2433), hex(0x0e141d));
     }
+    // The hint bar's band goes down before anything else is drawn, so the list,
+    // the captions and the hint text all sit on top of it rather than being dimmed
+    // by it. It is not hidden when the menu or the view panel is open - those
+    // panels overlay it the way they overlay the rest of the content, so the bar
+    // never blinks out while they slide in or out.
+    if (cfg.showHints) drawHintShade(ui, cfg, hintShadeTop(cfg, ui), W, H);
     // Draw title (system name/logo)
     int padX = cfg.logicalW * 0.02f;
     int padY = cfg.logicalH * 0.02f;
@@ -3511,10 +4081,20 @@ static void drawUI(const AppConfig& cfg, AppState& st, UI& ui, double dt, const 
                     int textY = yTop;
                     if (i==st.idx) ui.rect(listX, yTop, listW, rowH, hex(0x555555, 128));
                     std::string name = romLabel(st, st.roms[i], cfg);
+                    // A marked title carries the star in front of its name, and the
+                    // name starts after it so the two never collide.
+                    int nameX = listX;
+                    int nameW = listW;
+                    if (isFavorite(st, st.roms[i])) {
+                        int sr = clampi((int)(rowH * 0.24f), 3, 7);
+                        drawStar(ui, listX + sr + 1, yTop + rowH / 2, sr, hex(cfg.highlightColor, 230));
+                        nameX = listX + 2 * sr + 4;
+                        nameW = std::max(20, listW - (nameX - listX));
+                    }
                     if (i == st.idx) {
                         float scrollSpeed = cfg.logicalW * 0.15f;
                         int fw = ui.textW(name, textSz, Face::BODY);
-                        if (fw > listW) {
+                        if (fw > nameW) {
                             switch (st.marquee.state) {
                             case AppState::Marquee::State::Waiting:
                                 st.marquee.timer += (float)dt;
@@ -3526,8 +4106,8 @@ static void drawUI(const AppConfig& cfg, AppState& st, UI& ui, double dt, const 
                                 break;
                             case AppState::Marquee::State::Scrolling:
                                 st.marquee.offset += (float)(scrollSpeed * (float)dt);
-                                if (st.marquee.offset >= fw - listW) {
-                                    st.marquee.offset = fw - listW;
+                                if (st.marquee.offset >= fw - nameW) {
+                                    st.marquee.offset = fw - nameW;
                                     st.marquee.state = AppState::Marquee::State::Paused;
                                     st.marquee.timer = 0;
                                 }
@@ -3548,13 +4128,13 @@ static void drawUI(const AppConfig& cfg, AppState& st, UI& ui, double dt, const 
                                 }
                                 break;
                             }
-                            int drawX = listX - (int)st.marquee.offset;
+                            int drawX = nameX - (int)st.marquee.offset;
                             ui.text(drawX, textY, name, textSz, hex(listColor));
                         } else {
-                            ui.text(listX, textY, name, textSz, hex(listColor));
+                            ui.text(nameX, textY, name, textSz, hex(listColor));
                         }
                     } else {
-                        ui.text(listX, textY, name, textSz, hex(listColor));
+                        ui.text(nameX, textY, name, textSz, hex(listColor));
                     }
                     }
                 }
@@ -3753,6 +4333,12 @@ if (shadowOn) {
                                std::max(textSz, fontPx(cfg, 0.045, cfg.titleScale)), hex(romColor),
                                Face::DISPLAY, Align::CENTER);
                 }
+              if (isFavorite(st, st.roms[romIdx])) {
+                  int sr = clampi((int)(cellH * 0.13f), 4, 9);
+                  int sx = drawX + sr + 2, sy = drawY + sr + 2;
+                  drawFilledCircle(ui, sx, sy, sr + 1, hex(0x141a22, 190));
+                  drawStar(ui, sx, sy, sr, hex(cfg.highlightColor, 240));
+              }
           }
     }
     // Horizontal cover art view
@@ -3919,6 +4505,13 @@ if (shadowOn) {
                 int noArtSz = std::max(titleSz, fontPx(cfg, 0.045, cfg.titleScale));
                 ui.textFit(drawX + drawW / 2, drawY + (tileCoverH - noArtSz) / 2, coverW - 12, name,
                            noArtSz, hex(hColor), Face::DISPLAY, Align::CENTER);
+              }
+
+              if (isFavorite(st, st.roms[romIdx])) {
+                  int sr = clampi((int)(coverH * 0.13f), 4, 9);
+                  int sx = drawX + sr + 2, sy = drawY + sr + 2;
+                  drawFilledCircle(ui, sx, sy, sr + 1, hex(0x141a22, 190));
+                  drawStar(ui, sx, sy, sr, hex(cfg.highlightColor, 240));
               }
 
               if (isCurrent && selTitleBottom < 0) {
@@ -4207,6 +4800,18 @@ if (shadowOn) {
             SDL_RenderSetClipRect(ui.getRenderer(), nullptr);
         }
     }
+    // A favourites filter can leave a system with nothing to list; without a word
+    // on the screen the panel would just be wallpaper and the hint bar.
+    if (st.mode == AppState::Mode::RomList && st.roms.empty() && !st.allRoms.empty()) {
+        int f = clampi(fontPx(cfg, 0.045f, cfg.titleScale), 12, 26);
+        int g = clampi(fontPx(cfg, 0.024f, cfg.chromeScale), 9, 16);
+        int titleH = ui.textH(f, Face::DISPLAY);
+        int midY = H / 2 - titleH - 6;
+        ui.textFit(W / 2, midY, W - 20, "NO FAVOURITES HERE", f, hex(cfg.highlightColor, 220),
+                   Face::DISPLAY, Align::CENTER);
+        ui.textFit(W / 2, midY + titleH + 4, W - 20, "SELECT + D MARKS A TITLE", g,
+                   hex(0xb9c6d4, 200), Face::BODY, Align::CENTER);
+    }
     // A launch that failed leaves a short note above the hint bar.
     if (st.noticeTime > 0.0f) {
         st.noticeTime -= (float)dt;
@@ -4305,6 +4910,7 @@ static void updateUI(AppState& st, const InputFrame& in, AppConfig& cfg, UI& ui)
             st.curSystem = st.systems[st.idx];
             st.curSysConfig = &cfg.systems.at(st.curSystem);
             st.roms = getRoms(joinPath(st.baseDir, st.curSystem), *st.curSysConfig);
+            st.allRoms = st.roms;   // the filter below narrows st.roms, never this
             st.meta = gameListFor(st.baseDir, st.curSystem);
             st.covers.meta = &st.meta;
             st.descFade = 1.0f;
@@ -4335,7 +4941,15 @@ static void updateUI(AppState& st, const InputFrame& in, AppConfig& cfg, UI& ui)
             int start = 0;
             if (sit != st.selBySystem.end() && !st.roms.empty())
                 start = std::clamp(sit->second.idx, 0, (int)st.roms.size() - 1);
-            gotoRomIndex(st, cfg, start);
+            // The system's SHOW filter (all titles or only the marked favourites)
+            // travels in resume.ini with the rest of its view state.
+            viewSettings(st).fav = (sit != st.selBySystem.end()) ? sit->second.fav : 0;
+            if (viewSettings(st).fav > 0) {
+                st.idx = start;
+                applyRomFilter(cfg, st);
+            } else {
+                gotoRomIndex(st, cfg, start);
+            }
             if (getenv("LAUNCHER_DEBUG"))
                 std::fprintf(stderr, "enter %s: %d titles, selection %d\n",
                              st.curSystem.c_str(), (int)st.roms.size(), st.idx);
@@ -4570,10 +5184,13 @@ static void releaseViewMemory(AppState& st) {
 
 static void reloadViewMemory(AppState& st, const AppConfig& cfg) {
     if (st.mode != AppState::Mode::RomList || st.curSysConfig == nullptr) return;
-    st.roms = getRoms(joinPath(st.baseDir, st.curSystem), *st.curSysConfig);
+    st.allRoms = getRoms(joinPath(st.baseDir, st.curSystem), *st.curSysConfig);
     st.meta = gameListFor(st.baseDir, st.curSystem);
     st.covers.meta = &st.meta;
     st.covers.romsDir = st.baseDir;
+    // The list on screen is the filtered one, so rebuilding it has to honour the
+    // system's SHOW setting rather than just re-reading the directory.
+    applyRomFilter(cfg, st);
 }
 
 int main(int argc, char** argv) {
@@ -4588,10 +5205,22 @@ int main(int argc, char** argv) {
     int autoPage = 0;       // --autopage N: inject N R1/L1 presses (negative = page left)
     int selectFrame = 0;    // --select-frame N: inject a select press at frame N
     std::vector<int> menuFrames;  // --menu-frame N[,N...]: inject Start presses at those frames
+    bool liveKeys = false;        // --live-keys: read one pad key per line from stdin
     std::vector<int> viewFrames;  // --view-frame N[,N...]: inject Select presses (View panel)
-    struct Inject { int frame; std::string key; int frames = 1; };
+    struct Inject {
+        int frame = 0;            // frame-based press: fire while frameCount is in [frame, frame+frames)
+        std::string key;
+        int frames = 1;
+        double at = -1.0;         // time-based press: fire when the loop has run for `at` seconds
+        double hold = 1.0 / 61.0; // seconds held, for the time-based form
+        bool fired = false;
+    };
     std::vector<Inject> injects;  // --script "F:key[,F:key:N]...": press key at frame F,
-                                   // optionally held for N frames (for tap/hold behaviour)
+                                   // optionally held for N frames (for tap/hold behaviour).
+                                   // A time with a dot - "1.5:select" or "1.5:sel:0.1" - is
+                                   // seconds of wall clock since the main loop started, which
+                                   // keeps a scripted walkthrough lined up with real time even
+                                   // when the emulator blocks the loop for a minute.
     // "20,40" -> {20, 40}: frame lists for the headless test hooks.
     auto parseFrames = [](const std::string& spec) {
         std::vector<int> out;
@@ -4668,6 +5297,7 @@ int main(int argc, char** argv) {
         else if (std::string(argv[i]) == "--view-frame")
             viewFrames = parseFrames(argv[i + 1]);
         else if (std::string(argv[i]) == "--select-frame") selectFrame = std::atoi(argv[i + 1]);
+        else if (std::string(argv[i]) == "--live-keys") liveKeys = true;
         else if (std::string(argv[i]) == "--script") {
             // --script "20:menu,25:down,30:select" injects presses at given
             // frames so menu/sub-menu flows can be driven headlessly.
@@ -4680,15 +5310,28 @@ int main(int argc, char** argv) {
                 if (colon != std::string::npos) {
                     std::string key = trim(item.substr(colon + 1));
                     int held = 1;
+                    double holdSec = -1.0;
                     // "F:key:N" holds the key for N frames, which is how the
                     // tap-vs-hold behaviour of Select is exercised headlessly.
                     size_t colon2 = key.find(':');
                     if (colon2 != std::string::npos) {
-                        held = std::atoi(key.substr(colon2 + 1).c_str());
+                        std::string h = trim(key.substr(colon2 + 1));
+                        if (h.find('.') != std::string::npos) holdSec = std::atof(h.c_str());
+                        else held = std::atoi(h.c_str());
                         key = trim(key.substr(0, colon2));
                     }
                     if (held < 1) held = 1;
-                    injects.push_back({std::atoi(item.substr(0, colon).c_str()), key, held});
+                    Inject inj;
+                    inj.key = key;
+                    std::string when = trim(item.substr(0, colon));
+                    if (when.find('.') != std::string::npos) {
+                        inj.at = std::atof(when.c_str());
+                        inj.hold = (holdSec > 0.0) ? holdSec : (double)held / 61.0;
+                    } else {
+                        inj.frame = std::atoi(when.c_str());
+                        inj.frames = (holdSec > 0.0) ? std::max(1, (int)(holdSec * 61.0)) : held;
+                    }
+                    injects.push_back(inj);
                 }
                 if (next == std::string::npos) break;
                 pos = next + 1;
@@ -4883,6 +5526,7 @@ int main(int argc, char** argv) {
         }
     }
     appState.systems = getSystems(cfg.romsDir, cfg.systems);
+    loadFavorites(cfg, appState);
     loadResume(cfg, appState);
     // Start where the previous session left off: the system the strip was on, or
     // the rom list it was in when a game was last started.
@@ -4941,6 +5585,11 @@ int main(int argc, char** argv) {
     int navSent = 0, navSentV = 0, togglesSent = 0, pagesSent = 0;
     Uint64 tPrev = SDL_GetPerformanceCounter();
     const double freq = (double)SDL_GetPerformanceFrequency();
+    const Uint64 loopStart = tPrev;   // --script "1.5:key" counts seconds from here
+    double lastInject = -1e9;         // when the last scripted press fired
+    static const double kInjectGap = 0.5;
+    if (liveKeys)
+        fcntl(STDIN_FILENO, F_SETFL, fcntl(STDIN_FILENO, F_GETFL, 0) | O_NONBLOCK);
     AppState::Mode prevMode = appState.mode;
 
     while (running) {
@@ -4951,6 +5600,7 @@ int main(int argc, char** argv) {
         double dt = std::min(1.0 / 15.0, std::max(1e-4, (double)(tNow - tPrev) / freq));
         tPrev = tNow;
         ++frameCount;
+        const double elapsed = (double)(tNow - loopStart) / freq;  // seconds of loop time
 
         SDL_Event e;
         InputFrame keyIn;
@@ -4979,12 +5629,14 @@ int main(int argc, char** argv) {
                 bool isEnd = (sym == SDLK_END);
                 bool isGridToggle = (sym == SDLK_g);
                 bool isViewKey = (sym == SDLK_v);
+                bool isFavKey = (sym == SDLK_f);
                 if (isSelect) { btnHeld[selIdx] = false; btnHoldTime[selIdx] = 0; }
                 if (isBack) { btnHeld[backIdx] = false; btnHoldTime[backIdx] = 0; }
                 if (isHome) { btnHeld[homeIdx] = false; btnHoldTime[homeIdx] = 0; }
                 if (isEnd) { btnHeld[endIdx] = false; btnHoldTime[endIdx] = 0; }
                 if (isGridToggle) { gridGPressed = false; gridGHoldTime = 0; }
                 if (isViewKey) { viewVPressed = false; viewVHoldTime = 0; }
+                if (isFavKey) { favPressed = false; favHoldTime = 0; }
                 break;
             }
             case SDL_CONTROLLERDEVICEADDED:
@@ -5006,16 +5658,21 @@ int main(int argc, char** argv) {
         kb.home = kb.home || keyIn.home;
         kb.end_ = kb.end_ || keyIn.end_;
         kb.gridToggle = kb.gridToggle || keyIn.gridToggle;
+        kb.fav = kb.fav || keyIn.fav;
         // --script "F:key:N" holds a pad key for N frames. That is the only way to
         // exercise the tap-vs-hold behaviour of Select without a hand on the pad.
         SyntheticPad synth;
         for (const auto& inj : injects) {
-            if (frameCount < inj.frame || frameCount >= inj.frame + inj.frames) continue;
+            bool on = (inj.at >= 0.0)
+                        ? (elapsed >= inj.at && elapsed < inj.at + inj.hold)
+                        : (frameCount >= inj.frame && frameCount < inj.frame + inj.frames);
+            if (!on) continue;
             if (inj.key == "sel") synth.select = true;
             else if (inj.key == "up") synth.up = true;
             else if (inj.key == "down") synth.down = true;
             else if (inj.key == "left") synth.left = true;
             else if (inj.key == "right") synth.right = true;
+            else if (inj.key == "d") synth.d = true;
         }
         InputFrame in = combine(kb, readGamepad(pad, dt, synth));
         if (appState.resumeGrace > 0.0) {
@@ -5055,22 +5712,64 @@ int main(int argc, char** argv) {
         for (int vf : viewFrames) {
             if (frameCount == vf) in.viewMenu = true;
         }
-        // --script "F:key,...": inject a press at frame F. Keys: menu, view,
-        // select, back, up, down, left, right.
-        for (const auto& inj : injects) {
-            if (frameCount != inj.frame) continue;
+        // --live-keys: one key per line on stdin ("down", "sel:0.12"). The press
+        // is queued as soon as it arrives, so a driving script can take a
+        // snapshot after each key instead of guessing when a fixed schedule lands.
+        if (liveKeys) {
+            char line[64];
+            ssize_t n = read(STDIN_FILENO, line, sizeof(line) - 1);
+            if (n > 0) {
+                line[n] = '\0';
+                std::string s = trim(std::string(line));
+                size_t c = s.find(':');
+                Inject inj;
+                inj.at = elapsed;
+                if (c != std::string::npos) {
+                    inj.key = trim(s.substr(0, c));
+                    double h = std::atof(s.substr(c + 1).c_str());
+                    inj.hold = (h > 0.0) ? h : 0.03;
+                } else {
+                    inj.key = s;
+                    inj.hold = 0.03;
+                }
+                if (!inj.key.empty()) injects.push_back(inj);
+            }
+        }
+        // --script "F:key" or "T:key" (T = seconds): inject a press. A frame is
+        // ~16 ms here, so without the gap a slow frame (cover art, a wedged card)
+        // would make several due presses land in one frame and the sequence would
+        // collapse into a burst.
+        for (auto& inj : injects) {
+            bool on;
+            if (inj.at >= 0.0) {
+                if (inj.fired || elapsed < inj.at) continue;
+                if (elapsed < lastInject + kInjectGap) continue;
+                lastInject = elapsed;
+                inj.fired = true;
+                on = true;
+            } else {
+                on = (frameCount == inj.frame);
+            }
+            if (!on) continue;
+            if (getenv("LAUNCHER_DEBUG"))
+                std::fprintf(stderr, "script: %s at %.2f s (frame %d)\n",
+                             inj.key.c_str(), elapsed, frameCount);
             if (inj.key == "menu") in.menu = true;
             else if (inj.key == "view") in.viewMenu = true;
             else if (inj.key == "select") in.select = true;
             else if (inj.key == "back") in.back = true;
-            else if (inj.key == "up") in.dy = -1.0f;
-            else if (inj.key == "down") in.dy = 1.0f;
-            else if (inj.key == "left") in.dx = -1.0f;
-            else if (inj.key == "right") in.dx = 1.0f;
+            // A "sel" hold in the same script makes Select the level modifier, so
+            // the scripted d-pad presses behave like a real pad: they adjust the
+            // level instead of moving the selection.
+            else if (inj.key == "up" && !synth.select) in.dy = -1.0f;
+            else if (inj.key == "down" && !synth.select) in.dy = 1.0f;
+            else if (inj.key == "left" && !synth.select) in.dx = -1.0f;
+            else if (inj.key == "right" && !synth.select) in.dx = 1.0f;
             else if (inj.key == "volu") in.volUp = true;
             else if (inj.key == "voldown") in.volDown = true;
             else if (inj.key == "briup") in.briUp = true;
             else if (inj.key == "bridown") in.briDown = true;
+            else if (inj.key == "fav") in.fav = true;
         }
         // select + d-pad up/down is the global volume shortcut, and select + d-pad
         // left/right the backlight shortcut. Both are handled before the menu and
@@ -5081,20 +5780,30 @@ int main(int argc, char** argv) {
             if (v != cfg.volume || cfg.volumeMuted) {
                 setVolume(cfg, v, false);
                 appState.menu.setSoundSettings(cfg.volume, cfg.volumeMuted);
-                appState.notice = "VOLUME " + std::to_string(cfg.volume) + "%";
-                appState.noticeColor = (int)cfg.highlightColor;
-                appState.noticeTime = 1.6f;
             }
+            // Refresh the card on every press, even at 0 % or 100 % where the
+            // mixer cannot move: otherwise the card would blink while the key is
+            // still being held at the end of the range.
+            showLevelPanel(appState, cfg, 1, cfg.volume, cfg.volumeMuted);
         }
         if (in.briUp || in.briDown) {
             int b = clampi(cfg.lcdBrightness + (in.briUp ? 5 : -5), kBrightnessFloor, 100);
             if (b != cfg.lcdBrightness) {
                 setBrightness(cfg, b);
                 appState.menu.setBrightness(cfg.lcdBrightness);
-                appState.notice = "BRIGHTNESS " + std::to_string(cfg.lcdBrightness) + "%";
-                appState.noticeColor = (int)cfg.highlightColor;
-                appState.noticeTime = 1.6f;
             }
+            showLevelPanel(appState, cfg, 2, cfg.lcdBrightness, false);
+        }
+        // SELECT + D marks the highlighted title as a favourite. It is handled
+        // ahead of the panels so the marker can be set while the View panel is
+        // open, and the SHOW row updates under the player's fingers.
+        if (in.fav) {
+            if (appState.mode == AppState::Mode::RomList && !appState.roms.empty()) {
+                toggleFavorite(cfg, appState);
+                if (appState.view.isVisible())
+                    appState.view.refresh(effectiveViewSettings(cfg, appState, ui));
+            }
+            in.fav = false;
         }
         // Menu: Start (or m) toggles it. The d-pad navigates, A opens a sub-menu
         // or changes a field, < / > adjust values, B steps back (card first, then
@@ -5138,14 +5847,17 @@ int main(int argc, char** argv) {
             cfg.stripLabelsSelectedOnly = appState.menu.uiStripLabelsSelected();
         if (cfg.highlightColor != appState.menu.uiHighlightColor())
             cfg.highlightColor = appState.menu.uiHighlightColor();
-        if (cfg.volume != appState.menu.soundVolume() || cfg.volumeMuted != appState.menu.soundMuted())
+        if (cfg.volume != appState.menu.soundVolume() || cfg.volumeMuted != appState.menu.soundMuted()) {
             setVolume(cfg, appState.menu.soundVolume(), appState.menu.soundMuted());
+            showLevelPanel(appState, cfg, 1, cfg.volume, cfg.volumeMuted);
+        }
         // The Brightness card holds the live backlight level; setBrightness clamps it
         // to the range the panel tolerates, so put the card back in step with what
         // the panel actually got.
         if (cfg.lcdBrightness != appState.menu.brightnessValue()) {
             setBrightness(cfg, appState.menu.brightnessValue());
             appState.menu.setBrightness(cfg.lcdBrightness);
+            showLevelPanel(appState, cfg, 2, cfg.lcdBrightness, false);
         }
         appState.view.setHighlightColor(cfg.highlightColor);
         // View panel (Select): the d-pad walks the rows, A changes the view type,
@@ -5208,6 +5920,9 @@ int main(int argc, char** argv) {
         drawUI(cfg, appState, ui, dt, cfg.baseDir);
         appState.view.render(ui, cfg.logicalW, cfg.logicalH);
         appState.menu.render(ui, cfg.logicalW, cfg.logicalH);
+        // Last so the card is on top of the panels: the mixer and the backlight
+        // can be changed from any screen, menu open or not.
+        drawLevelPanel(ui, cfg, appState, cfg.logicalW, cfg.logicalH, dt);
         bool starting = appState.playRequested && !appState.roms.empty();
         if (starting) drawLaunchPanel(ui, cfg, buildGameInfo(cfg, appState));
         SDL_RenderPresent(ren);

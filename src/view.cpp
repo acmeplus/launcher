@@ -44,6 +44,13 @@ int ViewMenu::cycleMode(int mode, int dir) const {
 void ViewMenu::buildRows() {
     rows.clear();
     rows.push_back({"VIEW", modeName(s.mode), Kind::View, 0, 2});
+    // Which titles the list holds. Only rom lists have favourites; the systems
+    // screen is a list of systems, not of games.
+    if (screen == Screen::Roms) {
+        std::string v = s.fav > 0 ? "FAVOURITES" : "ALL";
+        if (s.fav > 0 && s.favCount > 0) v += " (" + std::to_string(s.favCount) + ")";
+        rows.push_back({"SHOW", v, Kind::Show, 0, 1});
+    }
     if (s.mode == 0) {
         rows.push_back({"TILES", s.tiles > 0 ? std::to_string(s.tiles) : "AUTO",
                         Kind::Tiles, kTilesMin, kTilesMax});
@@ -95,6 +102,12 @@ void ViewMenu::toggle(const ViewSettings& s_, Screen scr) {
     else open(s_, scr);
 }
 
+void ViewMenu::refresh(const ViewSettings& s_) {
+    if (!visible) return;
+    s = s_;
+    buildRows();
+}
+
 void ViewMenu::close() {
     visible = false;
     rows.clear();
@@ -128,6 +141,18 @@ bool ViewMenu::handleInput(int key) {
         if (m == s.mode) return false;
         s.mode = m;
         buildRows();
+        return true;
+    }
+
+    if (r.kind == Kind::Show) {
+        int on;
+        if (key == 3) on = 0;          // < = every title
+        else if (key == 4) on = 1;     // > = only favourites
+        else on = s.fav ? 0 : 1;       // A toggles
+        if (s.fav == on) return false;
+        s.fav = on;
+        buildRows();
+        if (debug()) std::fprintf(stderr, "view: show = %s\n", on ? "favourites" : "all");
         return true;
     }
 
@@ -195,7 +220,13 @@ void ViewMenu::render(UI& ui, int logicalW, int logicalH) {
     // Flush with the right border when fully in, parked off-screen when out.
     int x = logicalW - (int)(slide * (float)panelW);
 
-    if (x > 0) ui.dim(0, 0, x, panelH, 90);
+    // The dim behind the panel fades with the slide: as the panel leaves, the
+    // backdrop behind it has to come back progressively. Dimming at full strength
+    // until slide hits exactly 0 leaves the screen dark for the last frames while
+    // the panel's accent edge is already gone.
+    float dimK = (float)clampd(slide, 0.0, 1.0);
+    Uint8 dimA = (Uint8)(90 * dimK);
+    if (x > 0 && dimA > 0) ui.dim(0, 0, x, panelH, dimA);
 
     ui.rect(x, 0, panelW, panelH, kBg);
     ui.rect(x, 0, 3, panelH, accent);   // accent edge facing the content
@@ -268,7 +299,8 @@ void ViewMenu::render(UI& ui, int logicalW, int logicalH) {
     }
     ui.textFit(x + pad, panelH - footerH, maxHintW, hint, hintFont, kDim, Face::BODY, Align::LEFT);
 
-    // Soft shadow falling to the left of the panel.
+    // Soft shadow falling to the left of the panel, fading with the slide like the
+    // dim behind it.
     for (int i = 0; i < 8; i++)
-        ui.dim(x - 1 - i, 0, 1, panelH, (Uint8)(70 - i * 8));
+        ui.dim(x - 1 - i, 0, 1, panelH, (Uint8)((70 - i * 8) * dimK));
 }

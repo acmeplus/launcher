@@ -486,6 +486,7 @@ void Menu::close() {
     submenuIndex = -1;
     subPanel.rows.clear();
     netLevel = 0;
+    if (debug()) std::fprintf(stderr, "menu closed\n");
 }
 
 void Menu::back() {
@@ -1101,6 +1102,8 @@ void Menu::handleMainInput(int key) {
     } else if (key == 2) {
         openSubmenu(mainPanel.selected);
     }
+    if (debug() && n > 0)
+        std::fprintf(stderr, "menu card: %s\n", mainPanel.rows[mainPanel.selected].label.c_str());
 }
 
 void Menu::handleSubInput(int key) {
@@ -1525,8 +1528,14 @@ void Menu::render(UI& ui, int logicalW, int logicalH) {
 
     int coveredRight = x + panelW;
     if (subSlide > 0.0f) coveredRight = std::max(coveredRight, cardX + cardW);
-    if (coveredRight < logicalW)
-        ui.dim(coveredRight, 0, logicalW - coveredRight, logicalH, 90);
+    // The backdrop dim has to fade with the panel's slide. Dimming everything to
+    // the right of the panel at full strength until the panel is completely gone
+    // keeps the launcher dark for the last frames of the close animation, and the
+    // accent bar of the outgoing panel reads as a leftover on a still-dark screen.
+    float dimK = (float)clampd(slide, 0.0, 1.0);
+    Uint8 dimA = (Uint8)(90 * dimK);
+    if (coveredRight < logicalW && dimA > 0)
+        ui.dim(coveredRight, 0, logicalW - coveredRight, logicalH, dimA);
 
     if (subSlide > 0.0f) {
         if (subPanel.keyboard) renderKeyboard(ui, cardX, cardW, panelH, subPanel);
@@ -1536,7 +1545,8 @@ void Menu::render(UI& ui, int logicalW, int logicalH) {
     // while no card is open.
     renderPanel(ui, x, panelW, panelH, mainPanel, false, subSlide <= 0.0f);
 
-    // Soft shadow falling to the right of the last visible surface.
+    // Soft shadow falling to the right of the last visible surface, fading with the
+    // same factor so it does not outlive the panel that casts it.
     for (int i = 0; i < 8; i++)
-        ui.dim(coveredRight + i, 0, 1, panelH, (Uint8)(70 - i * 8));
+        ui.dim(coveredRight + i, 0, 1, panelH, (Uint8)((70 - i * 8) * dimK));
 }

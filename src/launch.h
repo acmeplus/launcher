@@ -46,6 +46,7 @@ struct GameInfo {
     std::string emulator;    // optional -emulator override
     std::string core;        // optional -core override
     std::string command;     // optional per-system shell command (see below)
+    std::string appendConfig; // RetroArch --appendconfig file for this launch ("" = none)
 };
 
 struct LaunchSettings {
@@ -59,6 +60,10 @@ struct LaunchSettings {
     // template, `command` in [roms.<system>] overrides it per system. Placeholders:
     //   {rom} {core} {system} {systemname} {name} {emulator} {thumbnail}
     std::string command;
+    // Path of the RetroArch --appendconfig file the launcher writes from the
+    // [core.<core>] and [system.<system>] sections of config.ini before each
+    // launch. Empty = no factory defaults configured, nothing is appended.
+    std::string overrideFile;
     bool execInPlace = false; // replace the launcher process instead of forking
 };
 
@@ -175,8 +180,11 @@ inline std::string expandCommand(const std::string& tmpl, const GameInfo& g) {
 }
 
 inline std::string launchCommandLine(const LaunchSettings& s, const GameInfo& g, const PadInfo& p) {
-    if (!g.command.empty() || !s.command.empty())
-        return expandCommand(g.command.empty() ? s.command : g.command, g);
+    if (!g.command.empty() || !s.command.empty()) {
+        std::string out = expandCommand(g.command.empty() ? s.command : g.command, g);
+        if (!g.appendConfig.empty()) out += " --appendconfig " + g.appendConfig;
+        return out;
+    }
     std::string out = s.launcher;
     for (const auto& a : launchArgs(s, g, p)) out += " " + a;
     return out;
@@ -258,6 +266,9 @@ static int launchGame(const LaunchSettings& s, const GameInfo& g, const PadInfo&
     std::string shellCmd = g.command.empty() ? s.command : g.command;
     if (!shellCmd.empty()) {
         shellCmd = expandCommand(shellCmd, g);
+        // RetroArch factory settings for this core/system (see raOverrideFile).
+        if (!g.appendConfig.empty())
+            shellCmd += " --appendconfig " + g.appendConfig;
         if (s.dryRun) {
             std::printf("%s\n", shellCmd.c_str());
             return 0;

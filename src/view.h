@@ -8,7 +8,9 @@
 // Layout choices the View panel edits. Zero means "let the theme decide"; the
 // panel is always seeded with the concrete numbers the layout is actually using,
 // so opening it never changes anything by itself. The panel also carries the
-// emulator core a rom list launches with, when the system has a choice.
+// emulator core a rom list launches with, when the system has a choice, and the
+// SHOW filter that decides whether a rom list lists every title or only the ones
+// marked as favourites with SELECT + D.
 struct ViewSettings {
     int mode = 0;     // 0 = horizontal strip, 1 = grid, 2 = list
     int tiles = 0;    // tiles in the strip
@@ -19,6 +21,8 @@ struct ViewSettings {
     int wrap = -1;    // -1 = theme default, 0 = off, 1 = cyclic strip
     int art = -1;     // selected art kind (index into artNames), -1 = auto
     std::vector<std::string> artNames;  // art kinds this screen has art for
+    int fav = 0;      // 0 = every title, 1 = only the ones marked as favourites
+    int favCount = 0; // marked titles in this system, for the SHOW row
     int core = -1;    // selected emulator core (index into coreNames), -1 = default
     std::vector<std::string> coreNames; // cores this system can run
     std::vector<std::string> coreLabels;// display names for those cores
@@ -44,6 +48,9 @@ public:
     void open(const ViewSettings& s, Screen screen);
     void close();
     void toggle(const ViewSettings& s, Screen screen);
+    // Same seeding, but without resetting which row is selected: used when the
+    // values behind the panel change while it is open (a title gets marked).
+    void refresh(const ViewSettings& s);
 
     // Advance the slide animation. Called once per frame before render().
     void update(double dt);
@@ -65,7 +72,7 @@ public:
     const ViewSettings& settings() const { return s; }
 
 private:
-    enum class Kind { View, Tiles, Cols, Rows, Lines, Wrap, Art, Core };
+    enum class Kind { View, Show, Tiles, Cols, Rows, Lines, Wrap, Art, Core };
 
     struct Row {
         std::string label;
