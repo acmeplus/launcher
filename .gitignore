@@ -1,0 +1,35 @@
+# Build output (Makefile -> build/, cross builds -> build-*/, CMake -> build-cmake/)
+build/
+build-*/
+
+# Runtime state the launcher writes into the app directory during a session.
+# config.ini and theme.ini are the shipped config and stay tracked.
+volume.ini
+brightness.ini
+favorites.ini
+resume.ini
+*.ini.new
+*.bak
+
+# Theme artwork and scraped media: large binaries referenced at runtime, not
+# source. Commit deliberately (or via LFS) if a set should ship with the repo.
+backgrounds/
+carbon/
+libretro-thumbnails/
+
+# Test content (rom folders the launcher scans)
+roms/
+test_roms/
+Nintendo_-_Game_Boy_Advance/
+
+# Dev screenshots at the repo root (the ones in assets/ and backgrounds/ are
+# not affected: this only matches top-level *.png)
+/*.png
+
+# Mocks used to test the volume/brightness job paths without the knulli stack
+/mock-*
+
+# OS / editor junk
+.DS_Store
+Thumbs.db
+*~
