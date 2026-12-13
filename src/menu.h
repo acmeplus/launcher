@@ -194,7 +194,10 @@ private:
     void refreshOptionValue(MenuOption& opt);
     std::string displayValue(const MenuOption& opt) const;
 
-    void runPowerAction(const std::string& action);
+    // Takes the action BY VALUE: callers pass pendingPowerAction, and the
+    // first thing this does is clear that member - a reference parameter
+    // would alias it and see an empty string (the old "no effect" bug).
+    void runPowerAction(std::string action);
 
     void renderPanel(UI& ui, int x, int w, int h, const Panel& p, bool card, bool drawHint = true);
     void renderKeyboard(UI& ui, int x, int w, int h, const Panel& p);

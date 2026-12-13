@@ -1199,7 +1199,7 @@ void Menu::refreshBrightnessCard() {
     subPanel.subtitle = "select + dpad left/right";
 }
 
-void Menu::runPowerAction(const std::string& action) {
+void Menu::runPowerAction(std::string action) {
     pendingPowerAction.clear();
     close();
 
@@ -1208,17 +1208,20 @@ void Menu::runPowerAction(const std::string& action) {
     if (action == "REBOOT") {
         // knulli-shutdown handles the knulli housekeeping: unpausing ES, muting
         // audio, turning the display off, and marking the boot flags.
-        if (system("/usr/bin/knulli-shutdown -r") != 0)
-            system("/sbin/shutdown -r now");
+        int rc = system("/usr/bin/knulli-shutdown -r");
+        if (rc != 0) rc = system("/sbin/shutdown -r now");
+        (void)rc;
         exitRequested = true;
     } else if (action == "SHUTDOWN") {
-        if (system("/usr/bin/knulli-shutdown -s") != 0)
-            system("/sbin/poweroff");
+        int rc = system("/usr/bin/knulli-shutdown -s");
+        if (rc != 0) rc = system("/sbin/poweroff");
+        (void)rc;
         exitRequested = true;
     } else if (action == "SUSPEND") {
         // knulli-suspend sets up the wake alarm / idle state and then suspends.
-        if (system("/usr/bin/knulli-suspend") != 0)
-            system("pm-suspend");
+        int rc = system("/usr/bin/knulli-suspend");
+        if (rc != 0) rc = system("pm-suspend");
+        (void)rc;
     }
 }
 
@@ -1574,21 +1577,17 @@ void Menu::renderPanel(UI& ui, int x, int w, int h, const Panel& p, bool card, b
     int avail = h - bodyTop - footerH;
     int rowPad = clampi((int)(h * 0.012f), 6, 14);
 
+    // The row font is the defined menu size (h * 0.033 * menuScale) and stays
+    // it: it never shrinks to fit the text. It used to shrink until the widest
+    // row's label and value shared one line, and shrink further with many rows,
+    // so the type jumped around with the panel's content. Overflowing text is
+    // ellipsized instead (see the row painter); many rows tighten the row gap,
+    // not the font.
     int textFont = clampi((int)(h * 0.033f * menuScale), 12, 26);
-    // A row is one line: the label is indented 12 px for the selection bar and the
-    // value is right-aligned, so shrink the type until both still share a line.
     int inner = w - 2 * pad;
-    for (const Row& r : p.rows) {
-        int bars = r.signal >= 0 ? 24 : 0;
-        while (textFont > 9 &&
-               12 + ui.textW(r.label, textFont, Face::BODY) +
-                   ui.textW(r.value, textFont, Face::BODY) + 8 + bars > inner)
-            --textFont;
-    }
     int rowH = 0;
     if (n > 0) {
         int fit = avail / n;                       // the most each row can take
-        while (textFont > 9 && ui.textH(textFont, Face::BODY) + 2 * rowPad > fit) --textFont;
         int textH = ui.textH(textFont, Face::BODY);
         // Rows are as tall as their text plus a small gap; whatever is left over is
         // not stuffed into the rows but left as space at the bottom of the panel.
@@ -1597,6 +1596,23 @@ void Menu::renderPanel(UI& ui, int x, int w, int h, const Panel& p, bool card, b
     int textH = ui.textH(textFont, Face::BODY);
     // Rows start under the rule and stack downwards; any height the rows do not
     // use stays at the bottom of the panel.
+
+    if (debug()) {
+        // Once per panel/title change, not every frame: the geometry is what the
+        // fixed font is supposed to keep stable across menu states. Card and
+        // panel track their last key separately - they alternate every frame.
+        static std::string lastCardKey, lastPanelKey;
+        std::string key = std::string(p.title) + "|" + std::to_string(n) +
+                          "|" + std::to_string(textFont);
+        std::string& last = card ? lastCardKey : lastPanelKey;
+        if (n == 0) last.clear();
+        else if (key != last) {
+            last = key;
+            std::fprintf(stderr,
+                         "menu panel geometry: title=%s rows=%d font=%d rowH=%d bodyTop=%d\n",
+                         p.title.c_str(), n, textFont, rowH, bodyTop);
+        }
+    }
 
     for (int i = 0; i < n; i++) {
         int y = bodyTop + i * rowH;
@@ -1608,24 +1624,33 @@ void Menu::renderPanel(UI& ui, int x, int w, int h, const Panel& p, bool card, b
             ui.rect(x + pad, y + 2, 4, rowH - 4, accent);
         }
 
-        int labelFont = textFont;
-        int labelW = ui.textW(r.label, labelFont, Face::BODY);
-        int valueW = r.value.empty() ? 0 : ui.textW(r.value, labelFont, Face::BODY);
-        int barW = r.signal >= 0 ? 4 * 5 + 4 : 0;
-        if (12 + labelW + valueW + barW + 8 > inner) valueW = 0;  // no room, drop the value
-
-        ui.text(x + pad + 12, y + (rowH - textH) / 2, r.label, labelFont,
-                selected ? accent : kDim, Face::BODY);
-
+        // Fixed font: the label (indented 12 px for the selection bar) keeps its
+        // natural width and is ellipsized only when it alone overflows; the value
+        // is right-aligned and takes what is left, ellipsized when it does not
+        // fit. The signal bars follow the label where it actually ends.
+        int bars = r.signal >= 0 ? 4 * 5 + 4 : 0;
+        int labelX = x + pad + 12;
+        int fullLabelW = ui.textW(r.label, textFont, Face::BODY);
+        int labelW = std::min(fullLabelW, std::max(0, inner - 12 - bars - 8));
         int right = x + w - pad;
-        if (valueW) {
-            ui.text(right - valueW, y + (rowH - textH) / 2, r.value, labelFont,
-                    selected ? accent : kText, Face::BODY);
+        int valueW = r.value.empty() ? 0
+                                     : std::max(0, inner - 12 - labelW - bars - 16);
+
+        ui.textFit(labelX, y + (rowH - textH) / 2, labelW, r.label, textFont,
+                   selected ? accent : kDim, Face::BODY, Align::LEFT);
+
+        if (valueW > 0) {
+            // Anchor at the right padding edge and let Align::RIGHT place the
+            // text: valueW is only the ellipsis budget, so anchoring at
+            // right - valueW would float short values towards the middle.
+            ui.textFit(right, y + (rowH - textH) / 2, valueW, r.value,
+                       textFont, selected ? accent : kText, Face::BODY,
+                       Align::RIGHT);
         }
         if (r.signal >= 0) {
             // Signal bars sit right after the label so they never collide with the
             // value on the right.
-            int bx = x + pad + 12 + labelW + 8;
+            int bx = labelX + labelW + 8;
             for (int b = 0; b < 4; b++) {
                 int bh = 4 + b * 3;
                 Col c = b < r.signal ? kAccent : Col{70, 80, 90, 160};

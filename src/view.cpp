@@ -270,25 +270,35 @@ void ViewMenu::render(UI& ui, int logicalW, int logicalH) {
     int avail = panelH - bodyTop - footerH;
     int rowPad = clampi((int)(panelH * 0.012f), 6, 14);
 
+    // The row font is the defined menu size (panelH * 0.033 * scale) and stays
+    // it: it never shrinks to fit the text. It used to shrink until the widest
+    // row shared one line, and shrink further with many rows, so the size jump
+    // around with the panel's content. Overflowing text is ellipsized instead
+    // (see the row painter below); many rows tighten the row gap, not the type.
     int textFont = clampi((int)(panelH * 0.033f * scale), 12, 26);
-    // Keep every row on one line: shrink the type until the label and its value
-    // still share the width of the panel.
     int inner = panelW - 2 * pad;
-    for (const Row& r : rows)
-        while (textFont > 9 &&
-               ui.textW(r.label, textFont, Face::BODY) + 8 +
-                   ui.textW(r.value, textFont, Face::BODY) > inner)
-            --textFont;
     int rowH = 0;
     if (n > 0) {
         int fit = avail / n;
-        while (textFont > 9 && ui.textH(textFont, Face::BODY) + 2 * rowPad > fit) --textFont;
-        int textH = ui.textH(textFont, Face::BODY);
+        int th = ui.textH(textFont, Face::BODY);
         // Rows are as tall as their text plus a small gap; the panel is not
         // stretched, the spare height is left below the list.
-        rowH = std::max(textH + 4, std::min(textH + 2 * rowPad, fit));
+        rowH = std::max(th + 4, std::min(th + 2 * rowPad, fit));
     }
     int textH = ui.textH(textFont, Face::BODY);
+
+    if (debug()) {
+        // Once per row-set/mode change, not every frame: the geometry is what
+        // the fixed font is supposed to keep stable across panel states.
+        static int lastRows = -1, lastMode = -1;
+        if (lastRows != n || lastMode != s.mode) {
+            lastRows = n;
+            lastMode = s.mode;
+            std::fprintf(stderr,
+                         "view panel geometry: rows=%d font=%d rowH=%d bodyTop=%d mode=%s\n",
+                         n, textFont, rowH, bodyTop, modeName(s.mode).c_str());
+        }
+    }
 
     for (int i = 0; i < n; i++) {
         int y = bodyTop + i * rowH;
@@ -300,15 +310,18 @@ void ViewMenu::render(UI& ui, int logicalW, int logicalH) {
             ui.rect(x + panelW - pad - 4, y + 2, 4, rowH - 4, accent);
         }
 
-        int labelW = ui.textW(r.label, textFont, Face::BODY);
-        int valueW = ui.textW(r.value, textFont, Face::BODY);
-        if (labelW + 8 + valueW > inner) valueW = 0;
-
-        ui.text(x + pad, y + (rowH - textH) / 2, r.label, textFont,
-                sel ? accent : kDim, Face::BODY);
-        if (valueW)
-            ui.text(x + panelW - pad - 8, y + (rowH - textH) / 2, r.value, textFont,
-                    sel ? accent : kText, Face::BODY, Align::RIGHT);
+        // Fixed font: the label identifies the row, so it keeps its full width
+        // (ellipsized only if it alone overflows); the value takes what is left
+        // and is ellipsized when it does not fit.
+        int fullLabelW = ui.textW(r.label, textFont, Face::BODY);
+        int labelW = std::min(fullLabelW, inner);
+        int valueW = r.value.empty() ? 0 : std::max(0, inner - 8 - fullLabelW);
+        int ty = y + (rowH - textH) / 2;
+        ui.textFit(x + pad, ty, labelW, r.label, textFont,
+                   sel ? accent : kDim, Face::BODY, Align::LEFT);
+        if (valueW > 0)
+            ui.textFit(x + panelW - pad - 8, ty, valueW, r.value, textFont,
+                       sel ? accent : kText, Face::BODY, Align::RIGHT);
     }
 
     // Footer hint: shrink the font until it fits the panel, and fall back to the

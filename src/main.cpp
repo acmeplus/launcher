@@ -3512,23 +3512,28 @@ static void drawThickLine(UI& ui, int x0, int y0, int x1, int y1, Col c, int thi
         return;
     }
 
-    ui.line(x0, y0, x1, y1, c);
-
     double dx = (double)x1 - x0;
     double dy = (double)y1 - y0;
     double len = std::sqrt(dx * dx + dy * dy);
 
+    // Offset the stroke symmetrically around the path. Offsetting to one side
+    // only makes parallel edges disagree: the battery outline's top edge then
+    // drops its ink inside the box while the bottom edge drops it outside, so
+    // the two ends of the same shape look different.
+    int start = -(thickness / 2);
+
     if (len < 1.0) {
-        ui.rect(x0, y0, thickness, thickness, c);
+        ui.rect(x0 + start, y0 + start, thickness, thickness, c);
         return;
     }
 
     double nx = -dy / len;
     double ny = dx / len;
 
-    for (int t = 1; t < thickness; t++) {
-        int ox = (int)std::lround(nx * t);
-        int oy = (int)std::lround(ny * t);
+    for (int t = 0; t < thickness; t++) {
+        double o = start + t;
+        int ox = (int)std::lround(nx * o);
+        int oy = (int)std::lround(ny * o);
         ui.line(x0 + ox, y0 + oy, x1 + ox, y1 + oy, c);
     }
 }
@@ -3585,45 +3590,82 @@ static void drawStar(UI& ui, int cx, int cy, int r, Col c) {
     }
 }
 
-// Wi-Fi glyph: a circle plus two arcs. SDL has no arc primitive, so the arcs are
-// short straight segments sampled around the circle.
+// Wi-Fi glyph: a dot plus two arcs. SDL has no arc primitive, and stroking
+// short polyline segments left the curves stair-stepped at status-bar size -
+// thin 1-2 px lines have no room to hide the jaggies. So the glyph is drawn
+// with per-pixel coverage instead: each pixel's alpha is the fraction of its
+// area the shape covers (4x4 subsamples), and the renderer's alpha blending
+// turns that into smooth edges. Coordinates follow the pixel convention -
+// pixel (px, py) spans [px, px+1) x [py, py+1).
 static void drawWifiGlyph(UI& ui, int x, int y, int w, int h, Col c) {
-    int cx = x + w / 2;
-    int cy = y + h;                      // bottom of the glyph box
-    int thickness = std::max(2, h / 8);
-    int dotR = std::max(2, h / 9);
+    // Drawn at output (physical) resolution, not logical: with a scaled
+    // logical viewport the renderer rasterises each 1-logical-px quad on the
+    // output grid, so AA coverage baked at logical size would land as chunky
+    // blocks. Switching to physical coordinates (the same pattern as
+    // UI::clearFull) lets the subsampled coverage resolve per output pixel.
+    SDL_Renderer* ren = ui.ren;
+    int lw = 0, lh = 0, ow = 0, oh = 0;
+    SDL_RenderGetLogicalSize(ren, &lw, &lh);
+    SDL_GetRendererOutputSize(ren, &ow, &oh);
+    bool phys = lw > 0 && lh > 0 && ow > 0 && oh > 0;
+    double sx = 1.0, sy = 1.0;
+    if (phys) {
+        sx = (double)ow / lw;
+        sy = (double)oh / lh;
+        SDL_RenderSetLogicalSize(ren, 0, 0);
+    }
+    x = (int)std::lround(x * sx);
+    y = (int)std::lround(y * sy);
+    w = std::max(1, (int)std::lround(w * sx));
+    h = std::max(1, (int)std::lround(h * sy));
 
-    drawFilledCircle(ui, cx, cy - dotR, dotR, c);
-
-    const double outerR = std::max(5.0, (double)h - dotR);
-    const double innerR = std::max(outerR * 0.55, dotR + 2.0);
-
-    auto stroke = [&](int x0, int y0, int x1, int y1) {
-        drawThickLine(ui, x0, y0, x1, y1, c, thickness);
-    };
+    constexpr int SS = 4;                          // subsamples per axis
+    const double cx = x + w / 2.0;
+    const int stroke = std::max(2, h / 7);         // a touch thicker than before
+    const double halfT = stroke / 2.0;
+    const double dotR = std::max(2.0, h / 8.0);
+    const double dotCY = y + h - dotR - 1.0;       // dot sits at the box bottom
+    // The arcs stay inside the box: the top arc's outer edge meets the top row.
+    const double outerR = dotCY - y - halfT - 0.5;
+    const double innerR = std::max(dotR + stroke + 1.0, outerR * 0.6);
 
     // A slightly wider arc angle reads as a Wi-Fi glyph better than a
     // quarter-circle at small sizes.
-    const double a0 = M_PI / 6.0;
+    const double a0 = M_PI / 6.0;                  // 30 deg .. 150 deg sweep
     const double a1 = 5.0 * M_PI / 6.0;
-    const int steps = 28;
-    const double dotCY = (double)(cy - dotR);
+    const double dotR2 = dotR * dotR;
+    const double outLim2 = (outerR + halfT + 1.0) * (outerR + halfT + 1.0);
 
-    for (int k = 0; k < 2; k++) {
-        double r = innerR + (outerR - innerR) * k;
-        double prevX = cx + r * std::cos(a0);
-        double prevY = dotCY - r * std::sin(a0);
-
-        for (int i = 1; i <= steps; i++) {
-            double t = (double)i / steps;
-            double a = a0 + (a1 - a0) * t;
-            double nextX = cx + r * std::cos(a);
-            double nextY = dotCY - r * std::sin(a);
-            stroke((int)prevX, (int)prevY, (int)nextX, (int)nextY);
-            prevX = nextX;
-            prevY = nextY;
+    for (int py = y; py < y + h; py++) {
+        for (int px = x; px < x + w; px++) {
+            int cov = 0;
+            for (int sy = 0; sy < SS; sy++) {
+                double fy = py + (sy + 0.5) / SS;
+                for (int sx = 0; sx < SS; sx++) {
+                    double fx = px + (sx + 0.5) / SS;
+                    double dx = fx - cx;
+                    double dy = dotCY - fy;        // y-up towards the arcs
+                    double d2 = dx * dx + dy * dy;
+                    bool on = d2 <= dotR2;
+                    if (!on && dy > 0.0 && d2 <= outLim2) {
+                        double ang = std::atan2(dy, dx);
+                        if (ang >= a0 && ang <= a1) {
+                            double d = std::sqrt(d2);
+                            on = std::fabs(d - innerR) <= halfT ||
+                                 std::fabs(d - outerR) <= halfT;
+                        }
+                    }
+                    if (on) cov++;
+                }
+            }
+            if (cov) {
+                Col pc = c;
+                pc.a = (Uint8)((int)c.a * cov / (SS * SS));
+                ui.rect(px, py, 1, 1, pc);
+            }
         }
     }
+    if (phys) SDL_RenderSetLogicalSize(ren, lw, lh);
 }
 
 static void drawRoundedOutline(UI& ui, int x, int y, int w, int h, Col c, int r, int thickness) {
@@ -3635,15 +3677,19 @@ static void drawRoundedOutline(UI& ui, int x, int y, int w, int h, Col c, int r,
         return;
     }
 
-    drawThickLine(ui, x + r, y, x + w - r - 1, y, c, thickness);
-    drawThickLine(ui, x + r, y + h - 1, x + w - r - 1, y + h - 1, c, thickness);
-    drawThickLine(ui, x, y + r, x, y + h - r - 1, c, thickness);
-    drawThickLine(ui, x + w - 1, y + r, x + w - 1, y + h - r - 1, c, thickness);
-
-    drawThickLine(ui, x + r, y, x, y + r, c, thickness);
-    drawThickLine(ui, x + w - r - 1, y, x + w - 1, y + r, c, thickness);
-    drawThickLine(ui, x + r, y + h - 1, x, y + h - r - 1, c, thickness);
-    drawThickLine(ui, x + w - r - 1, y + h - 1, x + w - 1, y + h - r - 1, c, thickness);
+    // Segments run counter-clockwise (screen coords, y down) so that an even
+    // thickness stroke - which drawThickLine biases against its normal - lands
+    // inside the nominal rect on every side. With mixed directions the top
+    // edge dropped its ink inside the box while the bottom edge dropped it
+    // outside, and the shape read as lopsided.
+    drawThickLine(ui, x + w - r - 1, y, x + r, y, c, thickness);                 // top    R->L
+    drawThickLine(ui, x + r, y, x, y + r, c, thickness);                         // top-left
+    drawThickLine(ui, x, y + r, x, y + h - r - 1, c, thickness);                 // left   T->B
+    drawThickLine(ui, x, y + h - r - 1, x + r, y + h - 1, c, thickness);         // bottom-left
+    drawThickLine(ui, x + r, y + h - 1, x + w - r - 1, y + h - 1, c, thickness); // bottom L->R
+    drawThickLine(ui, x + w - r - 1, y + h - 1, x + w - 1, y + h - r - 1, c, thickness); // bottom-right
+    drawThickLine(ui, x + w - 1, y + h - r - 1, x + w - 1, y + r, c, thickness); // right  B->T
+    drawThickLine(ui, x + w - 1, y + r, x + w - r - 1, y, c, thickness);         // top-right
 }
 
 static void drawRoundedFill(UI& ui, int x, int y, int w, int h, Col c) {
@@ -3700,17 +3746,19 @@ static void drawBtGlyph(UI& ui, int x, int y, int w, int h, Col c) {
 static void drawBatteryGlyph(UI& ui, int x, int y, int w, int h, int percent, Col fill, Col border) {
     int corner = std::max(1, std::min(2, h / 6));
     int strokeW = std::max(2, h / 8);
+    // The nub stays inside the glyph's width so the layout's batW budget holds
+    // and the percent text never collides with it.
+    int nubW = std::max(2, w / 7);
+    int nubH = std::max(3, h / 3);
+    int bodyW = w - nubW - 1;
 
-    drawRoundedOutline(ui, x, y, w, h, border, corner, strokeW);
-
-    int nubW = 2;
-    int nubH = std::max(2, h / 3);
-    ui.rect(x + w, y + (h - nubH) / 2, nubW, nubH, border);
+    drawRoundedOutline(ui, x, y, bodyW, h, border, corner, strokeW);
+    ui.rect(x + bodyW, y + (h - nubH) / 2, nubW, nubH, border);
 
     if (percent < 0) return;
 
     int inset = std::max(3, strokeW + 1);
-    int maxFillW = std::max(1, w - 2 * inset);
+    int maxFillW = std::max(1, bodyW - 2 * inset);
     int fillW = std::max(1, (int)((double)maxFillW * percent / 100.0 + 0.5));
     int fillH = std::max(1, h - 2 * inset);
     drawRoundedFill(ui, x + inset, y + inset, fillW, fillH, fill);
@@ -4877,7 +4925,6 @@ static void drawLaunchPanel(UI& ui, const AppConfig& cfg, const GameInfo& g) {
     int big = clampi(fontPx(cfg, 0.055, cfg.titleScale), 12, 40);
     int small = clampi(fontPx(cfg, 0.026, cfg.chromeScale), 9, 18);
     std::string name = g.name.empty() ? prettify(pathStem(g.rom)) : g.name;
-    ui.text(W / 2, H / 2 - small - 8, name, big, hex(0xE9C467), Face::DISPLAY, Align::CENTER);
     // The core is named too: a system can have more than one, and the player
     // just picked one in the View panel.
     std::string sub = g.systemName;
@@ -4889,7 +4936,15 @@ static void drawLaunchPanel(UI& ui, const AppConfig& cfg, const GameInfo& g) {
                 if (c.core == g.core) { label = c.label; break; }
         sub += "  ·  " + label;
     }
-    ui.text(W / 2, H / 2 + 6, sub, small, hex(0x93a3b4, 210), Face::BODY, Align::CENTER);
+    // Stack the two lines by their measured heights and centre the block, so
+    // the pair never collides however large the text scales get (fixed offsets
+    // around H/2 overlap once the title font outgrows its band).
+    int nameH = ui.textH(big, Face::DISPLAY);
+    int subH = ui.textH(small, Face::BODY);
+    int gap = clampi((int)(cfg.logicalH * 0.015f), 4, 16);
+    int top = (H - (nameH + gap + subH)) / 2;
+    ui.text(W / 2, top, name, big, hex(0xE9C467), Face::DISPLAY, Align::CENTER);
+    ui.text(W / 2, top + nameH + gap, sub, small, hex(0x93a3b4, 210), Face::BODY, Align::CENTER);
     ui.text(W / 2, H - (int)(cfg.logicalH * 0.05f), "STARTING",
            clampi(fontPx(cfg, 0.02, cfg.chromeScale), 8, 14), hex(0x93a3b4, 150), Face::BODY, Align::CENTER);
 }

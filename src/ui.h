@@ -3,7 +3,10 @@
 #include <SDL_image.h>
 #include <SDL_ttf.h>
 
+#include <algorithm>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <string>
 #include <unordered_map>
@@ -11,8 +14,8 @@
 #include "lib.h"
 
 enum class Face : int {
-    DISPLAY = 0,  // Bebas Neue — headings, big titles
-    BODY = 1,     // Acre — body text
+    DISPLAY = 0,  // headings, big titles (bundled: Bebas Neue)
+    BODY = 1,     // body text (bundled: Acre)
 };
 
 enum class Align : int {
@@ -20,6 +23,15 @@ enum class Align : int {
     CENTER = 1,
     RIGHT = 2,
 };
+
+// True for names that identify a monospace face (DejaVu Sans Mono, Courier,
+// Consolas, ...). SDL_ttf cannot report a face's pitch, so the file name is
+// the practical signal - UI text wants proportional type everywhere.
+inline bool looksMonospace(const std::string& lowerName) {
+    return lowerName.find("mono") != std::string::npos ||
+           lowerName.find("courier") != std::string::npos ||
+           lowerName.find("consolas") != std::string::npos;
+}
 
 // UI layer over an SDL_Renderer: TTF text (with texture cache) + primitives.
 // All coordinates are in the logical 640x480 space.
@@ -57,6 +69,17 @@ struct UI {
     };
     std::unordered_map<Key, Tex, KeyHash> textCache;
 
+    // Font discovery is a chain, not a hardcoded pair of file names. Per face:
+    //   1. the bundled fonts, preferred by their classic pairing (a
+    //      bebas/freiheitschrift-style display face, an acre-style body face);
+    //   2. any other bundled font file, monospace-named ones skipped;
+    //   3. proportional system fonts from the usual places (DejaVu on knulli/
+    //      buildroot, the distro defaults on desktop Linux, Helvetica/Arial on
+    //      macOS);
+    //   4. any bundled file at all - a last resort that still beats no text.
+    // The first file that opens wins; display and body may end up on the same
+    // font. Candidates that are missing or broken simply fail to open and the
+    // chain falls through.
     bool init(SDL_Renderer* r, const std::string& baseDir) {
         ren = r;
         // Initialize SDL_image
@@ -66,43 +89,113 @@ struct UI {
             fontNote = "TTF_Init failed";
             return false;
         }
+
         // Load fonts from "assets", "assets/fonts" or "fonts" directory under baseDir
         std::string fontsDir = joinPath(baseDir, "assets");
         if (isDirectory(joinPath(fontsDir, "fonts"))) fontsDir = joinPath(fontsDir, "fonts");
         if (!isDirectory(fontsDir)) fontsDir = joinPath(baseDir, "fonts");
         if (!isDirectory(fontsDir)) fontsDir = baseDir;
+
+        std::vector<std::string> prefDisplay, prefBody, bundledOther, bundledAll;
         std::vector<std::string> files = listDir(fontsDir);
-        std::string displayFont, bodyFont;
+        std::sort(files.begin(), files.end());  // deterministic picks across runs
         for (auto& f : files) {
-            std::string lowerF = lower(f);
-            if (lowerF.find("freif") != std::string::npos || lowerF.find("bebas") != std::string::npos) {
-                displayFont = joinPath(fontsDir, f);
-            } else if (lowerF.find("acre") != std::string::npos) {
-                bodyFont = joinPath(fontsDir, f);
+            std::string ext = pathExt(f);
+            if (ext != "ttf" && ext != "otf" && ext != "ttc") continue;
+            std::string lf = lower(f);
+            std::string path = joinPath(fontsDir, f);
+            bundledAll.push_back(path);
+            if (lf.find("freif") != std::string::npos ||
+                lf.find("bebas") != std::string::npos)
+                prefDisplay.push_back(path);
+            else if (lf.find("acre") != std::string::npos)
+                prefBody.push_back(path);
+            else if (!looksMonospace(lf))
+                bundledOther.push_back(path);
+        }
+
+        // Proportional system fonts in their usual places, most characteristic
+        // first; anything missing just fails to open and falls through.
+        static const char* const kSystemFonts[] = {
+            "/usr/share/fonts/dejavu/DejaVuSans.ttf",  // knulli / buildroot
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/TTF/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+            "/usr/share/fonts/opentype/noto/NotoSans-Regular.ttf",
+            "/usr/share/fonts/gnu-free/FreeSans.ttf",
+            "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+            // Fedora/RHEL urw-base35 (Nimbus Sans is Helvetica-metric)
+            "/usr/share/fonts/opentype/urw-base35/NimbusSans-Regular.otf",
+            "/usr/share/fonts/type1/urw-base35/NimbusSans-Regular.otf",
+            // knulli's EmulationStation resources: proportional, wide coverage
+            "/usr/share/emulationstation/resources/Rubik-Regular.ttf",
+            "/usr/share/emulationstation/resources/ubuntu_condensed.ttf",
+            // macOS
+            "/System/Library/Fonts/Helvetica.ttc",
+            "/System/Library/Fonts/Geneva.ttf",
+            "/System/Library/Fonts/Supplemental/Arial.ttf",
+            "/Library/Fonts/Arial.ttf",
+            "/System/Library/Fonts/Supplemental/Verdana.ttf",
+        };
+        std::vector<std::string> systemFonts;
+        for (const char* p : kSystemFonts) {
+            std::string path = p;
+            if (isFile(path) && !looksMonospace(lower(path)))
+                systemFonts.push_back(path);
+        }
+
+        // The fallback faces open at a size derived from the actual output
+        // resolution: the panel formulas scale with the logical canvas, and
+        // this object is only what font() hands back when a sized open ever
+        // fails - no fixed pixel sizes.
+        int basePx = 16;
+        int ow = 0, oh = 0;
+        if (ren && SDL_GetRendererOutputSize(ren, &ow, &oh) == 0 && oh > 0)
+            basePx = clampi((int)(oh * 0.035f), 12, 32);
+
+        // First candidate that opens wins; remember which file it was.
+        auto openFirst = [&](const std::vector<std::string>& cands,
+                             std::string& chosen) -> TTF_Font* {
+            for (const auto& p : cands) {
+                TTF_Font* f = TTF_OpenFont(p.c_str(), basePx);
+                if (f) {
+                    chosen = p;
+                    return f;
+                }
             }
-        }
-        // Default fallback fonts
-        if (!displayFont.empty()) {
-            fonts[(int)Face::DISPLAY] = TTF_OpenFont(displayFont.c_str(), 24);
-            fontPaths[(int)Face::DISPLAY] = displayFont;
-        }
-        if (!bodyFont.empty()) {
-            fonts[(int)Face::BODY] = TTF_OpenFont(bodyFont.c_str(), 20);
-            fontPaths[(int)Face::BODY] = bodyFont;
-        }
-        // Fallback: try default sizes
-        if (!fonts[(int)Face::DISPLAY]) {
-            fonts[(int)Face::DISPLAY] = TTF_OpenFont(displayFont.empty() ? bodyFont.c_str() : displayFont.c_str(), 24);
-            if (!fontPaths[(int)Face::DISPLAY].size()) {
-                fontPaths[(int)Face::DISPLAY] = displayFont.empty() ? bodyFont : displayFont;
-            }
-        }
-        if (!fonts[(int)Face::BODY]) {
-            fonts[(int)Face::BODY] = TTF_OpenFont(bodyFont.empty() ? displayFont.c_str() : bodyFont.c_str(), 20);
-            if (!fontPaths[(int)Face::BODY].size()) {
-                fontPaths[(int)Face::BODY] = bodyFont.empty() ? displayFont : bodyFont;
-            }
-        }
+            return nullptr;
+        };
+        auto extend = [](std::vector<std::string>& dst,
+                         const std::vector<std::string>& src) {
+            dst.insert(dst.end(), src.begin(), src.end());
+        };
+
+        std::vector<std::string> displayCands = prefDisplay;
+        std::vector<std::string> bodyCands = prefBody;
+        extend(displayCands, bundledOther);
+        extend(displayCands, systemFonts);
+        extend(displayCands, bundledAll);
+        extend(bodyCands, bundledOther);
+        extend(bodyCands, systemFonts);
+        extend(bodyCands, bundledAll);
+
+        fonts[(int)Face::DISPLAY] =
+            openFirst(displayCands, fontPaths[(int)Face::DISPLAY]);
+        fonts[(int)Face::BODY] =
+            openFirst(bodyCands, fontPaths[(int)Face::BODY]);
+
+        if (getenv("LAUNCHER_DEBUG"))
+            std::fprintf(stderr, "fonts: display=%s body=%s base=%dpx\n",
+                         fontPaths[(int)Face::DISPLAY].empty()
+                             ? "(none)"
+                             : fontPaths[(int)Face::DISPLAY].c_str(),
+                         fontPaths[(int)Face::BODY].empty()
+                             ? "(none)"
+                             : fontPaths[(int)Face::BODY].c_str(),
+                         basePx);
+        if (!fonts[(int)Face::DISPLAY] && !fonts[(int)Face::BODY])
+            fontNote = "no font could be loaded";
         return fonts[(int)Face::DISPLAY] || fonts[(int)Face::BODY];
     }
 
@@ -257,23 +350,26 @@ tex = SDL_CreateTextureFromSurface(ren, surf);
         SDL_RenderCopy(ren, tex, nullptr, &dst);
     }
 
+    // The ellipsized form of s that fits maxW (s unchanged when it fits). Shared
+    // by textFit and by callers that need the fitted width (e.g. the signal bars
+    // that follow a menu label).
+    std::string fitText(int maxW, const std::string& s, int size, Face f) {
+        if (textW(s, size, f) <= maxW || s.size() <= 3) return s;
+        std::string truncated;
+        for (size_t i = 0; i < s.size(); i++) {
+            truncated += s[i];
+            if (textW(truncated + "…", size, f) > maxW) {
+                truncated = truncated.substr(0, truncated.size() - 1) + "…";
+                break;
+            }
+        }
+        return truncated;
+    }
+
     // shrink-free version: ellipsize with "…" if wider than maxW
     void textFit(int x, int y, int maxW, const std::string& s, int size, Col c,
                  Face f, Align a) {
-        std::string display = s;
-        int tw = textW(display, size, f);
-        if (tw > maxW && s.size() > 3) {
-            std::string truncated;
-            for (size_t i = 0; i < s.size(); i++) {
-                truncated += s[i];
-                if (textW(truncated + "…", size, f) > maxW) {
-                    truncated = truncated.substr(0, truncated.size() - 1) + "…";
-                    break;
-                }
-            }
-            display = truncated;
-        }
-        text(x, y, display, size, c, f, a);
+        text(x, y, fitText(maxW, s, size, f), size, c, f, a);
     }
 
     // draw text centered on (cx, cy) into a surface (used for cover placeholders)
