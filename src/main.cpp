@@ -51,6 +51,7 @@ struct SystemStatus {
     bool charging = false;
     bool wifi = false;
     std::string wifiName;     // interface the verdict came from
+    int bt = -1;              // -1 = no Bluetooth config (glyph hidden), 0 = off, 1 = on
     std::string clock = "--:--";
 };
 
@@ -97,6 +98,7 @@ struct AppConfig {
     bool statusVisible = true;
     int statusBattery = -1;     // forced battery percentage (boards with no sysfs battery)
     int statusWifi = -1;        // 1 = connected, 0 = disconnected
+    int statusBt = -1;          // forced Bluetooth state: 1 = on, 0 = off
     std::string wifiInterface;  // interface to report in the debug trace
     bool showHints = true;      // controller hint bar at the bottom of every view
     // config.ini [settings] hintShade / hintShadeAlpha: the hint bar sits on a
@@ -494,6 +496,8 @@ static void parseSettings(const std::string& baseDir, AppConfig& cfg) {
             if (found != s.end()) cfg.statusBattery = clampi(std::atoi(found->second.c_str()), -1, 100);
             found = s.find("wifi");
             if (found != s.end()) cfg.statusWifi = clampi(std::atoi(found->second.c_str()), -1, 1);
+            found = s.find("bt");
+            if (found != s.end()) cfg.statusBt = clampi(std::atoi(found->second.c_str()), -1, 1);
             found = s.find("wifi_interface");
             if (found != s.end()) cfg.wifiInterface = trim(found->second);
         }
@@ -3440,6 +3444,20 @@ static bool readWifi(std::string& iface) {
     return false;
 }
 
+// Bluetooth is not sysfs-visible on every board (the a133 images have no
+// /sys/class/bluetooth at all), so the state comes from the same key KNULLI's
+// own tooling toggles: controllers.bluetooth.enabled in the system config.
+// The file (or the key) is missing off-KNULLI -> -1 -> the header hides the
+// glyph, same policy as the Wi-Fi/battery widgets.
+static int readBluetooth() {
+    auto ini = parseIni("/userdata/system/knulli.conf");
+    auto sec = ini.find("");
+    if (sec == ini.end()) return -1;
+    auto found = sec->second.find("controllers.bluetooth.enabled");
+    if (found == sec->second.end()) return -1;
+    return std::atoi(found->second.c_str()) != 0 ? 1 : 0;
+}
+
 static std::string currentClock() {
     std::time_t t = std::time(nullptr);
     std::tm tm{};
@@ -3469,12 +3487,14 @@ static void refreshStatus(SystemStatus& s, const AppConfig& cfg) {
     } else if (!readBattery(s.battery, s.charging)) {
         s.battery = -1;
     }
+    s.bt = cfg.statusBt >= 0 ? cfg.statusBt : readBluetooth();
     if (getenv("LAUNCHER_DEBUG")) {
         std::string bat = s.battery < 0 ? "none" : std::to_string(s.battery) + "%";
         std::string iface = s.wifiName.empty() ? "" : " (" + s.wifiName + ")";
-        std::fprintf(stderr, "status: wifi=%s%s battery=%s%s\n",
+        std::string bt = s.bt < 0 ? "none" : (s.bt == 1 ? "on" : "off");
+        std::fprintf(stderr, "status: wifi=%s%s battery=%s%s bt=%s\n",
                      s.wifi ? "up" : "down", iface.c_str(), bat.c_str(),
-                     s.charging ? " charging" : "");
+                     s.charging ? " charging" : "", bt.c_str());
     }
 }
 
@@ -3654,6 +3674,25 @@ static void drawRoundedFill(UI& ui, int x, int y, int w, int h, Col c) {
 
         if (x0 <= x1) ui.line(x0, yy, x1, yy, c);
     }
+}
+
+// Bluetooth glyph: the rune, five thick strokes in the logo's proportions -
+// two diagonals crossing the vertical stem at its midpoint, plus the two short
+// legs. Thick lines like the rest of the status cluster so it reads at header
+// size; drawn in logical units like the battery glyph.
+static void drawBtGlyph(UI& ui, int x, int y, int w, int h, Col c) {
+    int stroke = std::max(2, h / 8);
+    double inset = stroke / 2.0 + 0.5;   // keep the thick strokes inside the box
+    double x0 = x + inset, x1 = x + w - inset;
+    double y0 = y + inset, y1 = y + h - inset;
+    auto px = [&](double fx) { return (int)std::lround(x0 + (x1 - x0) * fx); };
+    auto py = [&](double fy) { return (int)std::lround(y0 + (y1 - y0) * fy); };
+    // Normalised logo path: (0,.261) (1,.757) (.489,1) (.489,0) (1,.25) (0,.739)
+    drawThickLine(ui, px(0), py(0.261), px(1), py(0.757), c, stroke);
+    drawThickLine(ui, px(1), py(0.757), px(0.489), py(1), c, stroke);
+    drawThickLine(ui, px(0.489), py(1), px(0.489), py(0), c, stroke);
+    drawThickLine(ui, px(0.489), py(0), px(1), py(0.25), c, stroke);
+    drawThickLine(ui, px(1), py(0.25), px(0), py(0.739), c, stroke);
 }
 
 // Battery glyph: thick rounded outline, terminal nub, and a rounded charge bar.
@@ -5045,18 +5084,20 @@ static void drawUI(const AppConfig& cfg, AppState& st, UI& ui, double dt, const 
             ui.text(titleX, titleY, title, font, hex(titleColor));
         }
     }
-    // Status cluster (top right): Wi-Fi icon, battery widget + percentage, and the
-    // position line. The board's RTC resets to its 2011 default on every boot, so
-    // the time is not worth the space: in a rom view that slot carries where the
-    // selection sits in the system instead - position, year and genre - followed by
-    // the name of the view Select / X is cycling through. Everything on this row is
-    // the same size, which is what keeps the header shallow enough for the fan to
-    // start just under it.
+    // Status cluster (top right): the position line, then the Wi-Fi, Bluetooth
+    // and battery widgets. The board's RTC resets to its 2011 default on every
+    // boot, so the time is not worth the space: in a rom view that slot carries
+    // where the selection sits in the system instead - year, genre and the
+    // index/total position. Everything on this row is the same size, which is
+    // what keeps the header shallow enough for the fan to start just under it.
     {
         int statusFont = headerFontPx(cfg);
         int boxH = ui.textH(statusFont, Face::BODY);
         int gap = int(cfg.logicalH * 0.012f);
         int wifiW = int(boxH * 1.4f);
+        int btW = std::max(6, int(boxH * 0.85f));   // wider than the rune's natural
+                                                     // proportion: it read too thin
+                                                     // next to the Wi-Fi glyph
         int batH = boxH;
         int batW = int(batH * 1.7f);
         std::string pct = st.status.battery < 0 ? std::string("-")
@@ -5064,29 +5105,42 @@ static void drawUI(const AppConfig& cfg, AppState& st, UI& ui, double dt, const 
         std::string statusStr = st.status.clock;
         if (st.mode == AppState::Mode::RomList && !st.roms.empty() &&
             st.idx >= 0 && st.idx < (int)st.roms.size()) {
-            statusStr = std::to_string(st.idx + 1) + "/" + std::to_string((int)st.roms.size());
             const RomMeta* m = romMeta(st, st.roms[st.idx]);
-            if (m && m->year > 0) statusStr += "  " + std::to_string(m->year);
-            if (m && !m->genre.empty()) statusStr += "  " + m->genre;
+            std::string parts;
+            if (m && m->year > 0) parts = std::to_string(m->year);
+            if (m && !m->genre.empty()) {
+                if (!parts.empty()) parts += "  ";
+                parts += m->genre;
+            }
+            std::string pos = std::to_string(st.idx + 1) + "/" + std::to_string((int)st.roms.size());
+            if (!parts.empty()) parts += "  ";
+            statusStr = parts + pos;
         }
-        statusStr += "  ·  " + currentViewName(st);
         int pctW = ui.textW(pct, statusFont, Face::BODY);
         int statusW = ui.textW(statusStr, statusFont, Face::BODY);
         // A widget is only drawn when the board actually has the hardware: no
         // wireless interface means no Wi-Fi glyph, no power_supply entry means no
-        // battery. Boards that report the hardware keep showing it even when the
-        // value is forced from config.ini.
+        // battery, no KNULLI Bluetooth key means no rune. Boards that report the
+        // hardware keep showing it even when the value is forced from config.ini.
         bool showWifi = cfg.statusWifi >= 0 || !st.status.wifiName.empty();
         bool showBat = cfg.statusBattery >= 0 || st.status.battery >= 0;
+        bool showBt = cfg.statusBt >= 0 || st.status.bt >= 0;
         if (cfg.statusVisible) {
             int total = statusW;
             if (showWifi) total += wifiW + gap;
+            if (showBt) total += btW + gap;
             if (showBat) total += batW + 2 + pctW + gap;
             int x = W - padX - total;
             int y = padY;
+            ui.text(x, y, statusStr, statusFont, hex(0xdfe6ee, 220), Face::BODY, Align::LEFT);
+            if (statusW > 0) x += statusW + gap;
             if (showWifi) {
                 drawWifiGlyph(ui, x, y, wifiW, boxH, st.status.wifi ? hex(0x6fd6a1, 230) : hex(0x8b98a6, 120));
                 x += wifiW + gap;
+            }
+            if (showBt) {
+                drawBtGlyph(ui, x, y, btW, boxH, st.status.bt == 1 ? hex(0x5aa7e6, 230) : hex(0x8b98a6, 120));
+                x += btW + gap;
             }
             if (showBat) {
                 Col batFill = batteryColor(st.status.battery);
@@ -5094,9 +5148,7 @@ static void drawUI(const AppConfig& cfg, AppState& st, UI& ui, double dt, const 
                 drawBatteryGlyph(ui, x, y, batW, batH, st.status.battery, batFill, batBorder);
                 x += batW + 2;
                 ui.text(x, y, pct, statusFont, batFill, Face::BODY, Align::LEFT);
-                x += pctW + gap;
             }
-            ui.text(x, y, statusStr, statusFont, hex(0xdfe6ee, 220), Face::BODY, Align::LEFT);
         }
     }
     // List items: the row pitch is the height of the rom name plus a gap, so the
@@ -7162,6 +7214,7 @@ int main(int argc, char** argv) {
     };
     int cliBattery = -1;    // --battery N: force the header battery percentage
     int cliWifi = -1;       // --wifi 0/1: force the header Wi-Fi indicator
+    int cliBt = -1;         // --bt 0/1: force the header Bluetooth indicator
     bool noStatus = false;  // --no-status: hide the status cluster
     bool noHints = false;   // --no-hints: hide the bottom controller hint bar
     bool noDescriptions = false;  // --no-descriptions: hide the rom description block
@@ -7265,6 +7318,7 @@ int main(int argc, char** argv) {
         }
         else if (std::string(argv[i]) == "--battery") cliBattery = std::atoi(argv[i + 1]);
         else if (std::string(argv[i]) == "--wifi") cliWifi = clampi(std::atoi(argv[i + 1]), 0, 1);
+        else if (std::string(argv[i]) == "--bt") cliBt = clampi(std::atoi(argv[i + 1]), 0, 1);
     }
 
     // Read the configuration before opening the window: the logical resolution
@@ -7276,6 +7330,7 @@ int main(int argc, char** argv) {
     // Command line wins over config.ini for the status widgets (test hooks).
     if (cliBattery >= 0) cfg.statusBattery = cliBattery;
     if (cliWifi >= 0) cfg.statusWifi = cliWifi;
+    if (cliBt >= 0) cfg.statusBt = cliBt;
     if (noStatus) cfg.statusVisible = false;
     if (noHints) cfg.showHints = false;
     if (noDescriptions) cfg.showDescriptions = false;

@@ -5,6 +5,7 @@
 #include <vector>
 #include "ui.h"
 #include "wifi.h"
+#include "bluetooth.h"
 
 // The backlight dial is a percentage of the panel's PWM range. The gl5201 node
 // accepts 0..max_brightness (160 on this board), but the PWM flickers below about
@@ -80,6 +81,9 @@ public:
 
     // Real Wi-Fi state, read through knulli's own tools (connman + iwlist).
     const Wifi& wifiState() const { return wifi; }
+
+    // Real Bluetooth state, read through knulli's own tools (knulli-bluetooth).
+    const Bluetooth& btState() const { return bt; }
 
     // Set when QUIT -> a power entry is chosen; the main loop uses it to leave the
     // launcher.
@@ -171,6 +175,7 @@ private:
     void closeSubmenu();
     void buildSubmenu(int entry);
     void refreshNetworkCard();
+    void refreshBluetoothCard();
     void refreshUiCard();
     void refreshSoundCard();
     void refreshBrightnessCard();
@@ -188,6 +193,7 @@ private:
     void handleMainInput(int key);
     void handleSubInput(int key);
     void handleNetworkInput(int key);
+    void handleBluetoothInput(int key);
 
     Panel mainPanel;
     Panel subPanel;
@@ -213,6 +219,12 @@ private:
     bool caps = false;
     int kbRow = 0, kbCol = 0;
     std::string netSignature;   // last Wi-Fi state the card was built from
+
+    // Bluetooth state. btLevel: 0 = the summary card, 1 = the device list.
+    Bluetooth bt;
+    int btLevel = 0;
+    int btIndex = 0;
+    std::string btSignature;    // last Bluetooth state the card was built from
 
     // USER INTERFACE card state.
     float titleScale = 1.0f;

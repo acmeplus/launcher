@@ -391,6 +391,7 @@ std::vector<MenuEntry> fallbackMenuEntries() {
     {"label":"SOUND","type":"sound","hint":"< > ADJUST  A MUTE/MUSIC"},
     {"label":"BRIGHTNESS","type":"brightness","hint":"< > ADJUST  A MAX"},
     {"label":"NETWORK","type":"wifi","hint":"DPAD NAVIGATE  A CHANGE  B BACK"},
+    {"label":"BLUETOOTH","type":"bluetooth","hint":"DPAD NAVIGATE  A CHANGE  B BACK"},
     {"label":"QUIT","type":"power","hint":"A SELECT  B BACK"}
   ]
 })";
@@ -415,10 +416,11 @@ Menu::Menu() {
     // one of them drives /usr/bin/knulli-* tools that this board does not have, so
     // they are left out of the list rather than shown as dead entries.
     for (const char* e : {"GAME", "USER INTERFACE", "SOUND", "BRIGHTNESS",
-                          "NETWORK", "QUIT"})
+                          "NETWORK", "BLUETOOTH", "QUIT"})
         mainPanel.rows.push_back({e, "", -1, -1, false, true});
 
     if (wifi.available()) wifi.poll();
+    if (bt.available()) bt.poll();
 }
 
 bool Menu::loadMenus(const std::string& baseDir) {
@@ -486,6 +488,7 @@ void Menu::close() {
     submenuIndex = -1;
     subPanel.rows.clear();
     netLevel = 0;
+    btLevel = 0;
     if (debug()) std::fprintf(stderr, "menu closed\n");
 }
 
@@ -501,8 +504,14 @@ void Menu::back() {
             if (netLevel == 0) refreshNetworkCard();
             return;
         }
+        if (currentEntry && currentEntry->type == "bluetooth" && btLevel > 0) {
+            btLevel--;
+            if (btLevel == 0) refreshBluetoothCard();
+            return;
+        }
         if (currentEntry && currentEntry->type != "ui" && currentEntry->type != "wifi" &&
-            currentEntry->type != "power" && menuStack.size() > 1) {
+            currentEntry->type != "bluetooth" && currentEntry->type != "power" &&
+            menuStack.size() > 1) {
             menuStack.pop_back();
             currentEntry = menuStack.back();
             refreshGenericCard();
@@ -517,6 +526,7 @@ void Menu::back() {
 // Ease the panel and the sub-menu card in/out.
 void Menu::update(double dt) {
     wifi.update();                       // reap the wireless command, if any
+    bt.update();                         // reap the bluetooth command, if any
     if (submenuIndex >= 0 && currentEntry && currentEntry->type == "wifi") {
         std::string sig = std::string(wifi.enabled() ? "1" : "0") +
                           (wifi.connected() ? wifi.connectedSsid() : "") +
@@ -526,6 +536,16 @@ void Menu::update(double dt) {
         if (sig != netSignature) {
             netSignature = sig;
             refreshNetworkCard();
+        }
+    }
+    if (submenuIndex >= 0 && currentEntry && currentEntry->type == "bluetooth") {
+        std::string sig = std::string(bt.enabled() ? "1" : "0") +
+                          (bt.busy() ? " busy" : "") + bt.action() +
+                          ":" + std::to_string(bt.devices().size()) +
+                          ":" + bt.connectedName() + ":" + bt.result();
+        if (sig != btSignature) {
+            btSignature = sig;
+            refreshBluetoothCard();
         }
     }
     const float target = visible ? 1.0f : 0.0f;
@@ -783,6 +803,13 @@ void Menu::buildSubmenu(int entry) {
         return;
     }
 
+    if (type == "bluetooth" || name == "BLUETOOTH") {
+        btLevel = 0;
+        if (bt.available()) bt.list();         // the list is fresh every time
+        refreshBluetoothCard();
+        return;
+    }
+
     if (type == "ui" || name == "USER INTERFACE") {
         subPanel.hint = currentEntry && !currentEntry->hint.empty()
                         ? currentEntry->hint
@@ -975,6 +1002,88 @@ void Menu::refreshNetworkCard() {
         ip.actionable = false;
         subPanel.rows.push_back(ip);
     }
+}
+
+// Re-build the BLUETOOTH card from knulli-bluetooth's state. The card has two
+// levels: the summary and the list of paired devices. Pairing itself runs
+// through knulli's agent (discover + auto-pair + connect), so there is no
+// keyboard level like the NETWORK card has.
+void Menu::refreshBluetoothCard() {
+    subPanel.rows.clear();
+    subPanel.subtitle.clear();
+    subPanel.keyboard = false;
+    subPanel.width = 0.34f;
+
+    if (!bt.available()) {
+        subPanel.hint = "B BACK";
+        subPanel.rows.push_back({"NO BLUETOOTH", "knulli-bluetooth missing", -1, -1, false, false});
+        return;
+    }
+
+    const auto& devs = bt.devices();
+    if (btIndex >= (int)devs.size()) btIndex = devs.empty() ? 0 : (int)devs.size() - 1;
+
+    if (btLevel == 1) {
+        subPanel.title = "DEVICES";
+        subPanel.width = 0.5f;
+        subPanel.hint = "DPAD PICK  A CONNECT  X REMOVE  B BACK";
+        if (devs.empty()) {
+            Row none;
+            none.label = "NO DEVICES";
+            none.value = bt.busy() ? bt.action() : (bt.enabled() ? "A PAIR" : "BT OFF");
+            none.actionable = true;
+            subPanel.rows.push_back(none);
+            return;
+        }
+        for (const auto& d : devs) {
+            Row r;
+            r.label = d.name.empty() ? d.id : d.name;
+            r.value = d.connected ? "ON" : "OFF";
+            r.actionable = true;
+            subPanel.rows.push_back(r);
+        }
+        if (subPanel.selected >= (int)subPanel.rows.size())
+            subPanel.selected = (int)subPanel.rows.size() - 1;
+        return;
+    }
+
+    subPanel.title = "BLUETOOTH";
+    subPanel.hint = "DPAD NAVIGATE  A CHANGE  B BACK";
+
+    Row btRow;
+    btRow.label = "BLUETOOTH";
+    btRow.value = bt.enabled() ? "ON" : "OFF";
+    btRow.toggleable = true;
+    btRow.actionable = true;
+    subPanel.rows.push_back(btRow);
+
+    Row pair;
+    pair.label = "PAIR";
+    if (bt.busy()) pair.value = bt.action();
+    else if (!bt.enabled()) pair.value = "NEEDS BT ON";
+    else pair.value = "NEW DEVICE";
+    pair.actionable = true;
+    subPanel.rows.push_back(pair);
+
+    Row devices;
+    devices.label = "DEVICES";
+    if (bt.busy()) devices.value = bt.action();
+    else if (!devs.empty()) devices.value = std::to_string(devs.size()) + " PAIRED";
+    else devices.value = "NONE";
+    devices.actionable = true;
+    subPanel.rows.push_back(devices);
+
+    Row status;
+    status.label = "STATUS";
+    if (bt.busy()) status.value = bt.action();
+    else if (bt.connectedCount() > 0) {
+        std::string name = bt.connectedName();
+        status.value = name.empty() ? "CONNECTED" : "CONNECTED: " + name;
+    }
+    else if (!bt.result().empty()) status.value = bt.result();
+    else status.value = bt.enabled() ? "TAP A" : "OFF";
+    status.actionable = true;
+    subPanel.rows.push_back(status);
 }
 
 // The USER INTERFACE card: three independent text scales - the titles in the
@@ -1247,6 +1356,11 @@ void Menu::handleSubInput(int key) {
         return;
     }
 
+    if (type == "bluetooth" || name == "BLUETOOTH") {
+        handleBluetoothInput(key);
+        return;
+    }
+
     handleGenericInput(key);
 }
 
@@ -1363,6 +1477,57 @@ void Menu::handleNetworkInput(int key) {
             wifi.connect(ssid, typedKey.empty() ? wifi.savedKey(ssid) : typedKey);
     }
     refreshNetworkCard();
+}
+
+// The BLUETOOTH card: summary -> device list. `A` toggles Bluetooth on the
+// summary, connects/disconnects the picked device in the list (or starts
+// pairing from the empty-list row); `X` forgets the picked device. Pairing
+// runs through knulli's agent - discover, pair, trust, connect - and needs
+// Bluetooth enabled.
+void Menu::handleBluetoothInput(int key) {
+    const auto& devs = bt.devices();
+
+    auto selected = [&]() -> const BtDevice* {
+        return btIndex < (int)devs.size() ? &devs[btIndex] : nullptr;
+    };
+
+    if (btLevel == 1) {
+        int n = (int)subPanel.rows.size();
+        if (key == 0 && subPanel.selected > 0) --subPanel.selected;
+        if (key == 1 && subPanel.selected < n - 1) ++subPanel.selected;
+        btIndex = subPanel.selected;
+
+        const BtDevice* pick = selected();
+        if (key == 2) {
+            if (!pick) bt.pair();                    // "NO DEVICES" row: pair a new one
+            else if (pick->connected) bt.disconnect(pick->id);
+            else bt.connect(pick->id);
+            refreshBluetoothCard();
+        } else if (key == 5 && pick) {               // X: forget the device
+            bt.remove(pick->id);
+            refreshBluetoothCard();
+        }
+        return;
+    }
+
+    // Summary level.
+    int n = (int)subPanel.rows.size();
+    if (key == 0 && subPanel.selected > 0) --subPanel.selected;
+    if (key == 1 && subPanel.selected < n - 1) ++subPanel.selected;
+
+    if (key != 2) return;   // everything else is just navigation
+
+    const std::string row = subPanel.rows[subPanel.selected].label;
+    if (row == "BLUETOOTH") {
+        bt.setEnabled(!bt.enabled());
+    } else if (row == "PAIR") {
+        bt.pair();
+    } else if (row == "DEVICES") {
+        btLevel = 1;
+        subPanel.selected = btIndex;
+        bt.list();          // a fresh list every time the list is opened
+    }
+    refreshBluetoothCard();
 }
 
 void Menu::renderPanel(UI& ui, int x, int w, int h, const Panel& p, bool card, bool drawHint) {
