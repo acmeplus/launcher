@@ -24,25 +24,25 @@ LDFLAGS  ?=
 BUILD_DIR ?= build
 
 # SDL2 discovery: pkg-config when available, plain -l flags otherwise.
-SDL_CFLAGS := $(shell $(PKG_CONFIG) --cflags sdl2 SDL2_image SDL2_ttf 2>/dev/null)
-SDL_LIBS   := $(shell $(PKG_CONFIG) --libs  sdl2 SDL2_image SDL2_ttf 2>/dev/null)
+SDL_CFLAGS := $(shell $(PKG_CONFIG) --cflags sdl2 SDL2_image SDL2_ttf SDL2_mixer 2>/dev/null)
+SDL_LIBS   := $(shell $(PKG_CONFIG) --libs  sdl2 SDL2_image SDL2_ttf SDL2_mixer 2>/dev/null)
 ifeq ($(SDL_LIBS),)
   # No pkg-config (or SDL2 installed without a .pc file).
   # Fall back to the Homebrew SDL2 locations on macOS, plain -l elsewhere.
   ifeq ($(shell uname -s),Darwin)
     BREW_PREFIX ?= $(shell command -v brew 2>/dev/null >/dev/null && brew --prefix)
     SDL_CFLAGS  = -I$(BREW_PREFIX)/include/SDL2
-    SDL_LIBS    = -L$(BREW_PREFIX)/lib -lSDL2 -lSDL2_image -lSDL2_ttf
+    SDL_LIBS    = -L$(BREW_PREFIX)/lib -lSDL2 -lSDL2_image -lSDL2_ttf -lSDL2_mixer
   else
     SDL_CFLAGS  =
-    SDL_LIBS    = -lSDL2 -lSDL2_image -lSDL2_ttf
+    SDL_LIBS    = -lSDL2 -lSDL2_image -lSDL2_ttf -lSDL2_mixer
   endif
 endif
 
 # Phase 1: the launcher plus the menu and view panels. Restore the full list as
 # more sources land: src/ui.cpp src/rom.cpp src/cover.cpp
 SRCS = src/main.cpp src/menu.cpp src/view.cpp
-HDRS = src/lib.h src/ui.h src/config.h src/alias.h src/menu.h src/view.h
+HDRS = src/lib.h src/ui.h src/config.h src/alias.h src/menu.h src/view.h src/wifi.h src/bluetooth.h src/music.h
 
 launcher: $(SRCS) $(HDRS)
 	@mkdir -p $(BUILD_DIR)
