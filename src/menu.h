@@ -89,6 +89,14 @@ public:
     // launcher.
     bool quitRequested() const { return exitRequested; }
 
+    // Set when the GAME menu's RESCAN ROMS action is triggered; the main loop
+    // consumes it to re-read the rom folders from disk.
+    bool consumeRescan() {
+        bool r = rescanRequested;
+        rescanRequested = false;
+        return r;
+    }
+
     // USER INTERFACE card. These are the launcher's own settings - the three text
     // scales, the four switches (hint bar, status, descriptions, strip labels) and
     // the menu highlight colour - and the main loop copies them back into the
@@ -201,6 +209,7 @@ private:
     int submenuIndex = -1;
     bool visible = false;
     bool exitRequested = false;
+    bool rescanRequested = false;   // GAME -> RESCAN ROMS triggered
     // QUIT -> REBOOT/SUSPEND/SHUTDOWN confirmation state. Empty means the normal
     // power options list is showing; otherwise the sub-panel is confirming this
     // action.

@@ -7171,6 +7171,58 @@ static void reloadViewMemory(AppState& st, const AppConfig& cfg) {
     applyRomFilter(cfg, st);
 }
 
+// GAME menu -> RESCAN ROMS: re-read the rom folders from disk so content added
+// over wifi or adb shows up without a restart. The systems list is rebuilt (a
+// system whose last rom went away drops off, a newly-filled one joins) and the
+// open system's list is refreshed through reloadViewMemory, which keeps the
+// title under the cursor and honours the favourites filter.
+static void rescanRomFolders(AppState& st, AppConfig& cfg) {
+    st.systems = getSystems(cfg.romsDir, cfg.systems);
+    const int maxIdx = std::max(0, (int)st.systems.size() - 1);
+
+    if (st.mode == AppState::Mode::RomList && st.curSysConfig != nullptr) {
+        auto it = std::find(st.systems.begin(), st.systems.end(), st.curSystem);
+        if (it == st.systems.end()) {
+            // The open system lost its last rom: fall back to the systems
+            // screen the way BACK would.
+            bool hv = st.curSysConfig->horizontalView;
+            rememberSelection(st);
+            st.mode = AppState::Mode::Systems;
+            st.idx = clampi(st.sysIdx, 0, maxIdx);
+            st.curSysConfig = nullptr;
+            st.gridView = false;
+            st.coverFlowView = false;
+            st.horizontalView = hv;
+            st.scrollY = 0;
+            st.gridCol = 0;
+            st.gridRow = 0;
+            if (!st.systems.empty()) {
+                if (st.systemsGrid) setSystemsGridPos(st, cfg, st.idx);
+                else centerSystemsStrip(st, cfg, st.idx);
+            }
+            saveResume(cfg, st);
+            st.resumeDirty = false;
+        } else {
+            st.sysIdx = (int)(it - st.systems.begin());
+            reloadViewMemory(st, cfg);
+            st.notice = st.curSystem + ": " +
+                        std::to_string((int)st.allRoms.size()) + " TITLES";
+        }
+    } else {
+        st.idx = clampi(st.idx, 0, maxIdx);
+        if (!st.systems.empty()) {
+            if (st.systemsGrid) setSystemsGridPos(st, cfg, st.idx);
+            else centerSystemsStrip(st, cfg, st.idx);
+        }
+        st.notice = std::to_string((int)st.systems.size()) + " SYSTEMS";
+    }
+    st.noticeColor = (int)cfg.highlightColor;
+    st.noticeTime = 3.0f;
+    if (getenv("LAUNCHER_DEBUG"))
+        std::fprintf(stderr, "rescan: %d systems, mode %d, notice \"%s\"\n",
+                     (int)st.systems.size(), (int)st.mode, st.notice.c_str());
+}
+
 int main(int argc, char** argv) {
     // Optional: --snapshot <file.bmp> renders a few frames then writes the final
     // frame to a BMP and exits (useful for headless UI checks / screenshots).
@@ -7836,6 +7888,9 @@ int main(int argc, char** argv) {
                 appState.menu.handleInput(6);   // Y: keyboard delete
             }
             if (appState.menu.quitRequested()) running = false;
+            // GAME -> RESCAN ROMS: re-read the rom folders (content added over
+            // wifi/adb shows up without a restart).
+            if (appState.menu.consumeRescan()) rescanRomFolders(appState, cfg);
             in = InputFrame();  // the menu consumed this frame's input
         }
         // The USER INTERFACE card holds the real values, so copy them back before

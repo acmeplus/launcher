@@ -386,7 +386,7 @@ std::vector<MenuEntry> fallbackMenuEntries() {
   "title": "SYSTEM SETTINGS",
   "hint": "DPAD NAVIGATE  A OPEN  B CLOSE",
   "entries": [
-    {"label":"GAME","type":"menu","hint":"DPAD NAVIGATE  A CHANGE  B BACK","options":[{"label":"GAME","type":"command","value":"CONFIGGEN SYSTEM SETTINGS","set_command":"echo knulli game settings are handled by configgen"}]},
+    {"label":"GAME","type":"menu","hint":"DPAD NAVIGATE  A SELECT  B BACK","options":[{"label":"RESCAN ROMS","type":"action","value":"rescan"}]},
     {"label":"USER INTERFACE","type":"ui","hint":"DPAD  < > ADJUST  A CHANGE  B BACK"},
     {"label":"SOUND","type":"sound","hint":"< > ADJUST  A MUTE/MUSIC"},
     {"label":"BRIGHTNESS","type":"brightness","hint":"< > ADJUST  A MAX"},
@@ -628,6 +628,8 @@ std::string Menu::displayValue(const MenuOption& opt) const {
         if (opt.value.empty()) return "(none)";
         return upper(opt.value);
     }
+    if (opt.type == "action")
+        return "";   // a one-shot action has no state to show; the label says it all
     if (!opt.value.empty()) return opt.value;
     return opt.label.empty() ? "" : "COMING SOON";
 }
@@ -757,6 +759,14 @@ void Menu::handleGenericInput(int key) {
             applyOption(opt, lower(opt.value) == "on" ? "off" : "on");
         } else if (opt.type == "slider") {
             applyOption(opt, std::to_string(opt.valueInt));
+        } else if (opt.type == "action") {
+            // One-shot in-app actions. The main loop consumes the request and
+            // does the work; the menu closes so the result is on screen at once.
+            if (opt.value == "rescan") {
+                rescanRequested = true;
+                if (debug()) std::fprintf(stderr, "menu: rescan requested\n");
+                close();
+            }
         } else {
             applyOption(opt, opt.value.empty() ? opt.label : opt.value);
         }
