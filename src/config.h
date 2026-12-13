@@ -128,6 +128,7 @@ struct SystemConfig {
     int artIndex = -1;          // selected art kind (index into the kinds present, -1 = auto)
     bool gridView = false;       // default view type for this system
     bool horizontalView = true;  // default view type for this system
+    bool coverFlowView = false;  // one cover at a time, neighbours fanned to the sides
     std::string background = ""; // theme image name under backgrounds/ (empty = use global default)
     std::string label = "";      // short name for the systems tiles (empty = display name)
     std::string displayName = ""; // full console name, e.g. "Game Boy Advance" (empty = built-in)
@@ -307,6 +308,7 @@ inline SystemMap loadSystemConfig(const std::string& path,
                     else sc.artOrder = defaultArtOrder;
                     if (sectionIt->second.count("view")) {
                         const std::string& v = sectionIt->second["view"];
+                        sc.coverFlowView = (v == "coverflow" || v == "flow");
                         sc.gridView = (v == "grid");
                         sc.horizontalView = (v == "horizontal" || v == "hlist");
                     }

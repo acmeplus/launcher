@@ -22,6 +22,7 @@ const int kTilesMin = 1, kTilesMax = 6;
 const int kColsMin  = 1, kColsMax  = 6;
 const int kGridRowsMin = 1, kGridRowsMax = 4;
 const int kListRowsMin = 1, kListRowsMax = 24;
+const int kSidesMin = 1, kSidesMax = 4;
 
 bool debug() { return getenv("LAUNCHER_DEBUG") != nullptr; }
 }
@@ -32,12 +33,13 @@ std::string ViewMenu::modeName(int mode) const {
     if (screen == Screen::Systems) return mode == 1 ? "GRID" : "STRIP";
     if (mode == 1) return "GRID";
     if (mode == 2) return "LIST";
+    if (mode == 3) return "COVERFLOW";
     return "HORIZONTAL";
 }
 
-// Systems only have two views; rom lists have three.
+// Systems only have two views; rom lists have four.
 int ViewMenu::cycleMode(int mode, int dir) const {
-    int n = screen == Screen::Systems ? 2 : 3;
+    int n = screen == Screen::Systems ? 2 : 4;
     return wrapIndex(mode + dir, n);
 }
 
@@ -59,12 +61,16 @@ void ViewMenu::buildRows() {
                         Kind::Cols, kColsMin, kColsMax});
         rows.push_back({"ROWS", s.rows > 0 ? std::to_string(s.rows) : "AUTO",
                        Kind::Rows, kGridRowsMin, kGridRowsMax});
+    } else if (s.mode == 3) {
+        // Cover flow: one cover in the middle, this many fanned out on each side.
+        int sides = s.sides > 0 ? std::min(s.sides, kSidesMax) : 2;
+        rows.push_back({"SIDES", std::to_string(sides), Kind::Sides, kSidesMin, kSidesMax});
     } else {
         int maxLines = s.maxLines > 0 ? s.maxLines : kListRowsMax;
         int lines = s.lines > 0 ? std::min(s.lines, maxLines) : maxLines;
         rows.push_back({"LINES", std::to_string(lines), Kind::Lines, 1, maxLines});
     }
-    if (s.mode == 0)
+    if (s.mode == 0 || s.mode == 3)
         rows.push_back({"WRAP", s.wrap >= 0 ? (s.wrap ? "ON" : "OFF") : "AUTO",
                        Kind::Wrap, 0, 1});
     // Only offer a choice when the system actually has more than one art kind.
@@ -126,10 +132,12 @@ bool ViewMenu::handleInput(int key) {
 
     if (key == 0) {  // up
         if (selected > 0) --selected;
+        if (debug()) std::fprintf(stderr, "view: row %d (%s)\n", selected, rows[selected].label.c_str());
         return false;
     }
     if (key == 1) {  // down
         if (selected < (int)rows.size() - 1) ++selected;
+        if (debug()) std::fprintf(stderr, "view: row %d (%s)\n", selected, rows[selected].label.c_str());
         return false;
     }
 
@@ -196,7 +204,8 @@ bool ViewMenu::handleInput(int key) {
     // Numeric rows: A and > increase, < decreases.
     int dir = (key == 3) ? -1 : 1;
     int& field = r.kind == Kind::Rows ? s.rows : (r.kind == Kind::Cols ? s.cols
-                       : r.kind == Kind::Lines ? s.lines : s.tiles);
+                       : r.kind == Kind::Lines ? s.lines
+                       : r.kind == Kind::Sides ? s.sides : s.tiles);
     int cur = field > 0 ? field : (dir > 0 ? r.lo : r.hi);   // AUTO: first step picks a number
     int v = clampi(cur + dir, r.lo, r.hi);
     if (v == cur) return false;

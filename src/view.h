@@ -12,12 +12,13 @@
 // SHOW filter that decides whether a rom list lists every title or only the ones
 // marked as favourites with SELECT + D.
 struct ViewSettings {
-    int mode = 0;     // 0 = horizontal strip, 1 = grid, 2 = list
+    int mode = 0;     // 0 = horizontal strip, 1 = grid, 2 = list, 3 = cover flow
     int tiles = 0;    // tiles in the strip
     int cols = 0;     // grid columns
     int rows = 0;     // grid rows
     int lines = 0;    // rom lines shown in the list view
     int maxLines = 0; // how many lines actually fit in the current list layout
+    int sides = 0;    // cover flow: covers fanned out on each side (0 = auto)
     int wrap = -1;    // -1 = theme default, 0 = off, 1 = cyclic strip
     int art = -1;     // selected art kind (index into artNames), -1 = auto
     std::vector<std::string> artNames;  // art kinds this screen has art for
@@ -72,7 +73,7 @@ public:
     const ViewSettings& settings() const { return s; }
 
 private:
-    enum class Kind { View, Show, Tiles, Cols, Rows, Lines, Wrap, Art, Core };
+    enum class Kind { View, Show, Tiles, Cols, Rows, Lines, Sides, Wrap, Art, Core };
 
     struct Row {
         std::string label;

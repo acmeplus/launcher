@@ -154,6 +154,13 @@ static inline int fontPx(const AppConfig& cfg, double frac, float scale) {
     return std::max(1, (int)std::lround(cfg.logicalH * frac * scale));
 }
 
+// The header is a single shallow row - the system name on the left, the position
+// line and the view name on the right - all at this size, so the cover-flow fan
+// can start just below it.
+static inline int headerFontPx(const AppConfig& cfg) {
+    return clampi(fontPx(cfg, 0.030, cfg.chromeScale), 9, 18);
+}
+
 // The "app directory" is where config.ini, theme.ini, alias.txt and assets/
 // live. During development the binary is built in build/ and the app directory
 // is the repository root (exeDir/../). When installed by knulli the binary is
@@ -1147,33 +1154,6 @@ static void padHeld(const GamepadState& gp, bool& up, bool& down, bool& left,
     }
 }
 
-// Runs while an emulator owns the display: the launcher's own loop is blocked in
-// launchGame(), so this thread is the only thing that can react to the pad during
-// a game. select + d-pad up/down steps the mixer and select + d-pad left/right
-// steps the backlight; the OSS driver picks the new volume.ini up on its next
-// write, and the backlight is a sysfs write, so there is nothing to draw.
-static void padLevelLoop(const GamepadState& gp, AppConfig& cfg, std::atomic<bool>& stop) {
-    if (!gp.pad && !gp.js) return;
-    while (!stop.load()) {
-        SDL_Event e;
-        while (SDL_PollEvent(&e)) {}   // keep SDL's queue from growing during a long game
-        bool up, down, left, right, select;
-        padHeld(gp, up, down, left, right, select);
-        bool fired = false;
-        if (select && (up || down)) {
-            int v = clampi(gVolume.load() + (up ? 5 : -5), 0, 100);
-            setVolume(cfg, v, false);   // raising the level unmutes
-            fired = true;
-        }
-        if (select && (left || right)) {
-            int b = clampi(cfg.lcdBrightness + (right ? 5 : -5), kBrightnessFloor, 100);
-            if (b != cfg.lcdBrightness) setBrightness(cfg, b);
-            fired = true;
-        }
-        SDL_Delay(fired ? 250 : 30);    // repeat rate while both keys are held
-    }
-}
-
 struct RepeatState { bool pressed = false; double hold = 0.0; };
 // LAUNCHER_DEBUG=1 also traces the raw buttons of an unmapped pad, so an
 // unknown controller can be described in config.ini [controller].
@@ -1456,6 +1436,82 @@ static SDL_Texture* buildCoverShadow(SDL_Renderer* ren, SDL_Surface* surf, int& 
     return tex;
 }
 
+// Cover flow reflection: the artwork mirrored vertically, squashed to
+// kReflectionRatio of its height and faded row by row, so the cover looks like it
+// is standing on a glossy floor. One blur pass softens it, and the alpha dies out
+// quadratically so there is no hard cut-off at the bottom. Cached per cover like
+// the shadow.
+static constexpr float  kReflectionRatio   = 0.20f;   // reflection height / cover height
+static constexpr float  kReflectionOpacity = 0.50f;   // alpha at the contact line
+static constexpr int    kReflectionBlur    = 1;
+
+static SDL_Texture* buildCoverReflection(SDL_Renderer* ren, SDL_Surface* surf, int& outW, int& outH) {
+    SDL_Surface* conv = SDL_ConvertSurfaceFormat(surf, SDL_PIXELFORMAT_RGBA32, 0);
+    if (!conv) {
+        if (getenv("LAUNCHER_DEBUG"))
+            std::fprintf(stderr, "reflection: SDL_ConvertSurfaceFormat failed: %s\n", SDL_GetError());
+        return nullptr;
+    }
+    int w = conv->w;
+    int h = std::max(4, (int)std::lround(conv->h * kReflectionRatio));
+    const uint8_t* src = (const uint8_t*)conv->pixels;
+    std::vector<uint8_t> px((size_t)w * h * 4, 0);
+
+    for (int y = 0; y < h; y++) {
+        // Row y of the reflection mirrors source row (h-1-y) stretched over the
+        // full cover height, and fades as it gets further from the cover.
+        float t = (float)y / (float)(h - 1);
+        float fade = (1.0f - t) * (1.0f - t) * kReflectionOpacity;
+        int sy = conv->h - 1 - (int)std::lround(t * (float)(conv->h - 1));
+        if (sy < 0) sy = 0;
+        if (sy > conv->h - 1) sy = conv->h - 1;
+        const uint8_t* srow = src + sy * conv->pitch;
+        uint8_t* drow = px.data() + (size_t)y * w * 4;
+        for (int x = 0; x < w; x++) {
+            drow[x * 4 + 0] = srow[x * 4 + 0];
+            drow[x * 4 + 1] = srow[x * 4 + 1];
+            drow[x * 4 + 2] = srow[x * 4 + 2];
+            drow[x * 4 + 3] = (uint8_t)std::lround((float)srow[x * 4 + 3] * fade);
+        }
+    }
+    SDL_FreeSurface(conv);
+
+    // A single 3x3 box pass: enough to take the pixel edge off a mirrored bitmap
+    // without costing anything worth measuring.
+    std::vector<uint8_t> tmp(px.size(), 0);
+    for (int pass = 0; pass < kReflectionBlur; pass++) {
+        for (int row = 0; row < h; row++) {
+            for (int col = 0; col < w; col++) {
+                int sumR = 0, sumG = 0, sumB = 0, sumA = 0, n = 0;
+                for (int by = -1; by <= 1; by++) {
+                    for (int bx = -1; bx <= 1; bx++) {
+                        int rr = row + by, cc = col + bx;
+                        if (rr < 0 || rr >= h || cc < 0 || cc >= w) continue;
+                        const uint8_t* p = px.data() + (size_t)(rr * w + cc) * 4;
+                        sumR += p[0]; sumG += p[1]; sumB += p[2]; sumA += p[3];
+                        ++n;
+                    }
+                }
+                uint8_t* d = tmp.data() + (size_t)(row * w + col) * 4;
+                d[0] = (uint8_t)(sumR / n);
+                d[1] = (uint8_t)(sumG / n);
+                d[2] = (uint8_t)(sumB / n);
+                d[3] = (uint8_t)(sumA / n);
+            }
+        }
+        px.swap(tmp);
+    }
+
+    SDL_Texture* tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC, w, h);
+    if (!tex) return nullptr;
+    SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
+    SDL_SetTextureScaleMode(tex, SDL_ScaleModeLinear);
+    SDL_UpdateTexture(tex, nullptr, px.data(), w * 4);
+    outW = w;
+    outH = h;
+    return tex;
+}
+
 // Draw a pre-built shadow texture offset south-east of a cover drawn at (x, y, drawW, drawH).
 // The margin is scaled by the same factor as the cover, so the silhouette lines up exactly.
 static void drawCachedShadow(SDL_Renderer* ren, int x, int y, int drawW, int drawH,
@@ -1556,6 +1612,10 @@ struct CoverLoader {
     mutable std::unordered_map<uint32_t, SDL_Texture*> shadowTexCache;
     mutable std::unordered_map<uint32_t, int> shadowTexW;
     mutable std::unordered_map<uint32_t, int> shadowTexH;
+    // Mirrored, faded copies of the same artwork for the cover flow view.
+    mutable std::unordered_map<uint32_t, SDL_Texture*> reflTexCache;
+    mutable std::unordered_map<uint32_t, int> reflTexW;
+    mutable std::unordered_map<uint32_t, int> reflTexH;
 
     void setRenderer(SDL_Renderer* r) { ren = r; }
 
@@ -1572,6 +1632,17 @@ struct CoverLoader {
             }
         }
         return false;
+    }
+
+    // The mirrored artwork for a cover that has already been loaded, with its
+    // size. Covers with no art return nullptr.
+    SDL_Texture* reflection(uint32_t hash, int& w, int& h) const {
+        auto it = reflTexCache.find(hash);
+        if (it == reflTexCache.end()) return nullptr;
+        auto iw = reflTexW.find(hash), ih = reflTexH.find(hash);
+        w = iw != reflTexW.end() ? iw->second : 0;
+        h = ih != reflTexH.end() ? ih->second : 0;
+        return it->second;
     }
 
     // One kind of art a system offers: its name (shown in the View panel) and the
@@ -1744,6 +1815,12 @@ struct CoverLoader {
             shadowTexW[h] = shW;
             shadowTexH[h] = shH;
         }
+        int rfW = 0, rfH = 0;
+        if (SDL_Texture* reflTex = buildCoverReflection(ren, surf, rfW, rfH)) {
+            reflTexCache[h] = reflTex;
+            reflTexW[h] = rfW;
+            reflTexH[h] = rfH;
+        }
         SDL_FreeSurface(surf);
         if (tex) {
             texCache[h] = tex;
@@ -1766,6 +1843,12 @@ struct CoverLoader {
         shadowTexCache.clear();
         shadowTexW.clear();
         shadowTexH.clear();
+        for (auto& kv : reflTexCache) {
+            if (kv.second) SDL_DestroyTexture(kv.second);
+        }
+        reflTexCache.clear();
+        reflTexW.clear();
+        reflTexH.clear();
     }
 };
 
@@ -1825,8 +1908,10 @@ struct Selection {
     int hSelected = 0;
     int gridCol = 0;
     int gridRow = 0;
-    int view = -1;      // 0 = strip, 1 = grid, 2 = list (-1 = never opened)
+    int view = -1;      // 0 = strip, 1 = grid, 2 = list, 3 = cover flow (-1 = never opened)
     int fav = 0;        // 0 = show every title, 1 = only the marked favourites
+    int sides = 0;      // cover flow: covers fanned out on each side (0 = the default)
+    int wrap = -1;      // -1 = the theme's wrap setting, 0 = off, 1 = on
 };
 struct AppState {
     enum class Mode { Systems, RomList } mode = Mode::Systems;
@@ -1853,6 +1938,10 @@ struct AppState {
 
     // Horizontal cover art view state
     bool horizontalView = false;
+    // Cover flow view: one title at a time, neighbours fanned out to the sides.
+    // It rides on the strip's scroll state (scrollX is the first visible slot of
+    // the window, scrollAnimX the eased position, the selection the centre slot).
+    bool coverFlowView = false;
     int scrollX = 0;          // first visible slot (logical, updated on input; cyclic lists may leave [0, N) until the animation settles)
     int hSelected = 0;        // index within visible range (0..tiles-1, see horizontalLayout)
     // Smooth animation state for horizontal scrolling
@@ -2387,6 +2476,127 @@ static bool horizontalCyclic(const HorizontalLayout& hl, int totalItems) {
     return hl.wrap && totalItems > hl.tiles;
 }
 
+// Cover flow layout. Same strip area as the horizontal view, but it is divided
+// between the selected cover, the reflection under it and the caption below that,
+// so the numbers come from the area rather than from a tile count. `sides` is how
+// many covers are fanned out on either side of the selected one.
+//
+// The fan is a perspective one: every cover stands on the same floor line, the
+// selected one faces the viewer, and the neighbours are yawed away around their
+// vertical axis. A yawed card projects as a trapezoid - the edge nearer the viewer
+// is taller than the edge further away - which is what persp() and arc() model.
+struct CoverFlowGeom {
+    LayoutRect area;
+    int sides = 2;         // covers on each side of the centre
+    bool wrap = true;
+    int maxW = 0;          // box the covers are scaled into (aspect applied after)
+    int maxH = 0;
+    int yaw = 60;          // degrees a cover one slot out from the centre is turned
+    int gap = 0;           // centre-to-centre distance to the neighbouring cover
+    int stack = 0;         // extra distance for each cover beyond the neighbour
+    float persp = 520.0f;  // viewer distance: smaller means stronger perspective
+    float arc = 300.0f;    // radius of the arc the covers stand on
+    int titleBand = 0;     // caption + position line reserved under the reflection
+    int hintReserve = 0;   // vertical space left for the hint bar at the bottom
+    int bandTop = 0;       // y the fan starts at - just under the header
+    int captionY = 0;      // y of the title line under the fan
+    int fanDepth = 0;      // how far below the floor line the fan is allowed to draw
+};
+
+static CoverFlowGeom coverFlowGeom(const AppConfig& cfg, const SystemConfig* sys,
+                                   const ViewSettings& v) {
+    CoverFlowGeom g;
+    g.area = cfg.themeLayout.horizontalArea;
+    g.wrap = cfg.themeLayout.horizontalWrap;
+    if (sys) {
+        auto it = cfg.systemThemeLayouts.find(sys->name);
+        if (it != cfg.systemThemeLayouts.end()) {
+            g.area = it->second.horizontalArea;
+            g.wrap = it->second.horizontalWrap;
+        }
+    }
+    if (v.sides > 0) g.sides = std::clamp(v.sides, 1, 4);
+    if (v.wrap >= 0) g.wrap = v.wrap != 0;
+
+    // The strip's bottom margin is where the description would sit; the reflection
+    // and the caption take that band instead, so the fan only has to clear the hint
+    // bar at the very bottom of the screen. (Text height is approximated from the
+    // font size here so the layout helpers do not need the UI object.)
+    int hintFont = clampi(fontPx(cfg, 0.024, cfg.chromeScale), 10, 20);
+    g.hintReserve = hintFont + clampi((int)(cfg.logicalH * 0.03f), 6, 20);
+
+    // The header is one shallow row - the system name on the left, the position line
+    // and the view name on the right - and the fan starts a few pixels under it,
+    // which is where the covers get their height from. ui.text draws a line box a
+    // little taller than the font size, hence the 1.25 factor.
+    int headerFont = headerFontPx(cfg);
+    int headerBottom = (int)(cfg.logicalH * 0.02f)
+                       + (int)std::lround(headerFont * 1.25f) + 3;   // a few px of margin
+    g.bandTop = std::min((int)g.area.y, headerBottom);
+    int areaH = std::max(60, (int)(cfg.logicalH - g.hintReserve) - g.bandTop);
+
+    int titleFont = clampi(fontPx(cfg, 0.052, cfg.titleScale), 12, 26);
+    g.titleBand = titleFont + 6;      // the title line, now the only caption
+    const int captionLimit = (int)cfg.logicalH - g.hintReserve;
+    const int captionGap = 4;         // breathing room between reflections and title
+
+    // The fan's width comes from how far apart the covers stand, not from how big
+    // they are: the neighbour is tucked behind the selected cover and every cover
+    // beyond it shows a ring of its outer edge. Each side cover is hinged at the
+    // edge behind the centre cover and swings outwards, so its near (outer) edge is
+    // closer to the viewer than its inner one and grows a little under perspective.
+    // The pitch is solved so the outermost cover's near edge lands at the edge of
+    // the strip - on a panel this narrow the rings just get thinner as SIDES grows,
+    // instead of the covers shrinking.
+    const double rad = (double)g.yaw * M_PI / 180.0;
+    const double half = (double)g.area.w / 2.0;
+    const double ring = 16.0;
+    auto pitch = [&](int maxH) {
+        int maxW = std::max(40, (int)std::lround(maxH * 1.35));
+        double hw = 0.5 * (double)maxW;
+        auto extent = [&](double xc) {
+            double zc = (xc * xc) / (2.0 * (double)g.arc);
+            double sOut = (double)g.persp / ((double)g.persp + zc - hw * std::sin(rad));
+            return (xc + hw * std::cos(rad)) * sOut;
+        };
+        // Bisection: the cover centre whose near edge just touches the strip edge.
+        double lo = 0.0, hi = half;
+        for (int i = 0; i < 40; ++i) {
+            double mid = (lo + hi) / 2.0;
+            if (extent(mid) > half) hi = mid; else lo = mid;
+        }
+        double outerXc = (lo + hi) / 2.0;
+        double gap = outerXc - (double)(g.sides - 1) * ring;
+        gap = std::min(gap, 0.80 * (double)maxW);   // never pull the covers apart
+        gap = std::max(gap, 0.35 * (double)maxW);   // ...or stack them invisibly
+        double stack = (g.sides > 1) ? (outerXc - gap) / (double)(g.sides - 1) : ring;
+        g.maxW = maxW;
+        g.gap = (int)std::lround(gap);
+        g.stack = (int)std::lround(std::min(std::max(stack, 6.0), 0.4 * (double)maxW));
+        // How deep the fan reaches below its floor line: a swung cover's near edge
+        // dips, and its reflection runs that much further down.
+        double sNear = (double)g.persp / ((double)g.persp + gap * gap / (2.0 * (double)g.arc)
+                                          - hw * std::sin(rad));
+        return 0.5 * (double)maxH * (sNear - 1.0) + (double)maxH * sNear * kReflectionRatio;
+    };
+
+    // Covers stand on the floor line and are as tall as the band allows - as tall as
+    // fits once the reflections and the title line are counted.
+    int maxH = std::max(40, (int)std::lround((double)(areaH - g.titleBand) / (1.0 + kReflectionRatio)));
+    double reflDepth = 0.0;
+    for (int i = 0; i < 10; ++i) {
+        reflDepth = pitch(maxH);
+        if (g.bandTop + maxH + reflDepth + captionGap + titleFont <= captionLimit) break;
+        maxH -= 4;
+    }
+    g.maxH = maxH;
+    int floorY = g.bandTop + g.maxH;
+    g.captionY = std::min(floorY + (int)std::lround(reflDepth) + captionGap, captionLimit - titleFont);
+    g.captionY = std::max(g.captionY, floorY + 2);
+    g.fanDepth = std::min((int)std::lround(reflDepth) + 6, g.captionY - floorY - 2);
+    return g;
+}
+
 // ================================================================== status
 // Header read-outs: Wi-Fi, battery and the clock. Everything comes from sysfs,
 // so nothing extra is needed on the device; config.ini's [status] section (or
@@ -2823,9 +3033,9 @@ static void drawLevelPanel(UI& ui, const AppConfig& cfg, AppState& st, int W, in
 
     int padX = (int)(W * 0.02f);
     int padY = (int)(H * 0.02f);
-    int statusFont = fontPx(cfg, 0.030, cfg.chromeScale);
+    int statusFont = headerFontPx(cfg);
     int x = W - padX - pwI;
-    int y = std::min(padY + ui.textH(statusFont, Face::BODY) + (int)(H * 0.018f),
+    int y = std::min(padY + ui.textH(statusFont, Face::BODY) + (int)(H * 0.012f),
                      H - phI - (int)(H * 0.02f));
 
     int ar = (int)((cfg.highlightColor >> 16) & 0xff);
@@ -2877,6 +3087,7 @@ static void drawLevelPanel(UI& ui, const AppConfig& cfg, AppState& st, int W, in
 // trace so the view cycle is easy to follow.
 static std::string currentViewName(const AppState& st) {
     if (st.mode == AppState::Mode::Systems) return st.systemsGrid ? "grid" : "strip";
+    if (st.coverFlowView) return "coverflow";
     if (st.gridView) return "grid";
     if (st.horizontalView) return "horizontal";
     return "list";
@@ -2898,6 +3109,25 @@ static void centerRomGrid(AppState& st, const AppConfig& cfg, int idx) {
     st.gridRow = rowAbs - st.scrollY;
     st.gridCol = idx % g.cols;
     st.idx = idx;
+    st.tileZoom.clear();
+}
+
+// Center the cover flow around `idx`. The fan's window is 2*sides+1 slots wide and
+// the selected title always occupies the middle slot, so there is no separate
+// hSelected the way the strip has one.
+static void centerCoverFlow(AppState& st, const AppConfig& cfg, int idx) {
+    CoverFlowGeom g = coverFlowGeom(cfg, st.curSysConfig, viewSettings(st));
+    int total = (int)st.roms.size();
+    if (total <= 0) return;
+    idx = std::clamp(idx, 0, total - 1);
+    // Whether the fan wraps or not, the selected title is always the middle slot:
+    // at the ends of a non-wrapping list the fan simply runs short of covers, which
+    // keeps the first and last titles reachable.
+    st.scrollX = idx - g.sides;
+    st.hSelected = g.sides;
+    st.idx = idx;
+    st.scrollAnimX = (float)st.scrollX;
+    st.scrollAnimating = false;
     st.tileZoom.clear();
 }
 
@@ -3126,11 +3356,14 @@ static void rememberSelection(AppState& st) {
     }
     if (st.curSystem.empty() || st.roms.empty()) return;
     Selection& s = st.selBySystem[st.curSystem];
-    int view = st.gridView ? 1 : (st.horizontalView ? 0 : 2);
+    int view = st.coverFlowView ? 3 : (st.gridView ? 1 : (st.horizontalView ? 0 : 2));
     int fav = viewSettings(st).fav;
+    int sides = viewSettings(st).sides;
+    int wrap = viewSettings(st).wrap;
     if (s.idx == st.idx && s.scrollX == st.scrollX && s.scrollY == st.scrollY &&
         s.hSelected == st.hSelected && s.gridCol == st.gridCol &&
-        s.gridRow == st.gridRow && s.view == view && s.fav == fav)
+        s.gridRow == st.gridRow && s.view == view && s.fav == fav &&
+        s.sides == sides && s.wrap == wrap)
         return;
     s.idx = st.idx;
     s.scrollX = st.scrollX;
@@ -3140,10 +3373,12 @@ static void rememberSelection(AppState& st) {
     s.gridRow = st.gridRow;
     s.view = view;
     s.fav = fav;
+    s.sides = sides;
+    s.wrap = wrap;
     st.resumeDirty = true;
     if (getenv("LAUNCHER_DEBUG"))
-        std::fprintf(stderr, "sel: %s idx=%d scrollX=%d hSelected=%d view=%d fav=%d\n",
-                     st.curSystem.c_str(), st.idx, st.scrollX, st.hSelected, view, fav);
+        std::fprintf(stderr, "sel: %s idx=%d scrollX=%d hSelected=%d view=%d fav=%d sides=%d wrap=%d\n",
+                     st.curSystem.c_str(), st.idx, st.scrollX, st.hSelected, view, fav, sides, wrap);
 }
 
 static std::string resumePath(const AppConfig& cfg) {
@@ -3172,6 +3407,8 @@ static void saveResume(const AppConfig& cfg, const AppState& st) {
         f << "gridRow = " << kv.second.gridRow << "\n";
         f << "view = " << kv.second.view << "\n";
         f << "fav = " << kv.second.fav << "\n";
+        if (kv.second.sides > 0) f << "sides = " << kv.second.sides << "\n";
+        if (kv.second.wrap >= 0) f << "wrap = " << kv.second.wrap << "\n";
     }
     f.flush();
     f.close();
@@ -3199,6 +3436,8 @@ static void loadResume(const AppConfig& cfg, AppState& st) {
         s.gridRow = intField(kv.second, "gridRow", 0);
         s.view = intField(kv.second, "view", -1);
         s.fav = intField(kv.second, "fav", 0);
+        s.sides = intField(kv.second, "sides", 0);
+        s.wrap = intField(kv.second, "wrap", -1);
     }
     auto r = ini.find("resume");
     if (r != ini.end()) {
@@ -3217,7 +3456,17 @@ static void gotoRomIndex(AppState& st, const AppConfig& cfg, int idx) {
     int total = (int)st.roms.size();
     if (total <= 0) { st.idx = 0; return; }
     idx = std::clamp(idx, 0, total - 1);
-    if (st.horizontalView) {
+    if (st.coverFlowView) {
+        centerCoverFlow(st, cfg, idx);
+        CoverFlowGeom g = coverFlowGeom(cfg, st.curSysConfig, viewSettings(st));
+        if (st.curSysConfig) {
+            // The fan reads one slot beyond its sides on each end while it slides.
+            for (int j = st.scrollX - 1; j <= st.scrollX + 2 * g.sides + 1; ++j) {
+                if (!g.wrap && (j < 0 || j >= total)) continue;
+                st.covers.loadCover(*st.curSysConfig, st.roms[wrapIndex(j, total)]);
+            }
+        }
+    } else if (st.horizontalView) {
         centerRomStrip(st, cfg, idx);
         // centerRomStrip only places the strip; the selection index itself has to
         // follow, or the highlight lands on the wrong tile.
@@ -3361,11 +3610,12 @@ static ViewSettings effectiveViewSettings(const AppConfig& cfg, AppState& st, UI
         v.rows = g.rows;
         v.wrap = systemsStripWrap(cfg, st) ? 1 : 0;
     } else {
-        v.mode = st.horizontalView ? 0 : (st.gridView ? 1 : 2);
+        v.mode = st.coverFlowView ? 3 : (st.horizontalView ? 0 : (st.gridView ? 1 : 2));
         HorizontalLayout hl = horizontalLayout(cfg, st.curSysConfig, v);
         GridGeom g = gridGeom(cfg, st.curSysConfig, v);
         v.tiles = hl.tiles;
         v.cols = g.cols;
+        v.sides = coverFlowGeom(cfg, st.curSysConfig, v).sides;
 
         // Compute the real maximum even when the current view is not the list, so
         // cycling to the list starts with the number of rows that actually fit.
@@ -3418,11 +3668,13 @@ static void applyViewSettings(AppConfig& cfg, AppState& st, const ViewSettings& 
         if (st.systemsGrid) setSystemsGridPos(st, cfg, st.idx);
         else centerSystemsStrip(st, cfg, st.idx);
     } else {
+        st.coverFlowView = (v.mode == 3);
         st.horizontalView = (v.mode == 0);
         st.gridView = (v.mode == 1);
         if (st.curSysConfig) {
             st.curSysConfig->horizontalView = st.horizontalView;
             st.curSysConfig->gridView = st.gridView;
+            st.curSysConfig->coverFlowView = st.coverFlowView;
             if (st.curSysConfig->artIndex != v.art) {
                 // Different art kind: the cached cover textures no longer match.
                 st.curSysConfig->artIndex = v.art;
@@ -3443,6 +3695,7 @@ static void applyViewSettings(AppConfig& cfg, AppState& st, const ViewSettings& 
         }
         if (st.horizontalView) centerRomStrip(st, cfg, st.idx);
         else if (st.gridView) centerRomGrid(st, cfg, st.idx);
+        else if (st.coverFlowView) centerCoverFlow(st, cfg, st.idx);   // the fan must stay centred on the selection
         else {
             st.scrollX = 0;
             st.scrollY = 0;
@@ -3772,10 +4025,15 @@ static void drawUI(const AppConfig& cfg, AppState& st, UI& ui, double dt, const 
                 if (sysIt->second.systemTextColor) titleColor = sysIt->second.systemTextColor;
             }
         }
+        // The system name is header chrome, not a headline: it shares the status
+        // row's size and sits on the same line, so the header is one shallow row and
+        // the cover-flow fan can start a few pixels under it. A theme may ask for a
+        // smaller name, never a taller one - a taller one would push the fan down.
         int titleX = titleCfg.x > 0 ? (int)titleCfg.x : padX;
-        int titleY = titleCfg.y > 0 ? (int)titleCfg.y : padY;
+        int titleY = padY;
         int font = titleCfg.fontSize > 0 ? (int)(titleCfg.fontSize * cfg.chromeScale)
-                                         : fontPx(cfg, 0.05, cfg.chromeScale);
+                                         : headerFontPx(cfg);
+        font = std::min(font, headerFontPx(cfg));
         std::string title = systemDisplayName(cfg, st.curSystem);
 
         std::string logoPath;
@@ -3803,12 +4061,15 @@ static void drawUI(const AppConfig& cfg, AppState& st, UI& ui, double dt, const 
             ui.text(titleX, titleY, title, font, hex(titleColor));
         }
     }
-    // Status cluster (top right): Wi-Fi icon, battery widget + percentage, clock.
-    // All three widgets are drawn in the same box so they read as one row: the
-    // text height sets the icon and battery heights. The layout name Select / X is
-    // cycling through sits just below it.
+    // Status cluster (top right): Wi-Fi icon, battery widget + percentage, and the
+    // position line. The board's RTC resets to its 2011 default on every boot, so
+    // the time is not worth the space: in a rom view that slot carries where the
+    // selection sits in the system instead - position, year and genre - followed by
+    // the name of the view Select / X is cycling through. Everything on this row is
+    // the same size, which is what keeps the header shallow enough for the fan to
+    // start just under it.
     {
-        int statusFont = fontPx(cfg, 0.030, cfg.chromeScale);
+        int statusFont = headerFontPx(cfg);
         int boxH = ui.textH(statusFont, Face::BODY);
         int gap = int(cfg.logicalH * 0.012f);
         int wifiW = int(boxH * 1.4f);
@@ -3816,9 +4077,17 @@ static void drawUI(const AppConfig& cfg, AppState& st, UI& ui, double dt, const 
         int batW = int(batH * 1.7f);
         std::string pct = st.status.battery < 0 ? std::string("-")
                                                 : std::to_string(st.status.battery) + "%";
-        std::string timeStr = st.status.clock;
+        std::string statusStr = st.status.clock;
+        if (st.mode == AppState::Mode::RomList && !st.roms.empty() &&
+            st.idx >= 0 && st.idx < (int)st.roms.size()) {
+            statusStr = std::to_string(st.idx + 1) + "/" + std::to_string((int)st.roms.size());
+            const RomMeta* m = romMeta(st, st.roms[st.idx]);
+            if (m && m->year > 0) statusStr += "  " + std::to_string(m->year);
+            if (m && !m->genre.empty()) statusStr += "  " + m->genre;
+        }
+        statusStr += "  ·  " + currentViewName(st);
         int pctW = ui.textW(pct, statusFont, Face::BODY);
-        int timeW = ui.textW(timeStr, statusFont, Face::BODY);
+        int statusW = ui.textW(statusStr, statusFont, Face::BODY);
         // A widget is only drawn when the board actually has the hardware: no
         // wireless interface means no Wi-Fi glyph, no power_supply entry means no
         // battery. Boards that report the hardware keep showing it even when the
@@ -3826,7 +4095,7 @@ static void drawUI(const AppConfig& cfg, AppState& st, UI& ui, double dt, const 
         bool showWifi = cfg.statusWifi >= 0 || !st.status.wifiName.empty();
         bool showBat = cfg.statusBattery >= 0 || st.status.battery >= 0;
         if (cfg.statusVisible) {
-            int total = timeW;
+            int total = statusW;
             if (showWifi) total += wifiW + gap;
             if (showBat) total += batW + 2 + pctW + gap;
             int x = W - padX - total;
@@ -3843,10 +4112,8 @@ static void drawUI(const AppConfig& cfg, AppState& st, UI& ui, double dt, const 
                 ui.text(x, y, pct, statusFont, batFill, Face::BODY, Align::LEFT);
                 x += pctW + gap;
             }
-            ui.text(x, y, timeStr, statusFont, hex(0xdfe6ee, 220), Face::BODY, Align::LEFT);
+            ui.text(x, y, statusStr, statusFont, hex(0xdfe6ee, 220), Face::BODY, Align::LEFT);
         }
-        int viewFont = fontPx(cfg, 0.022, cfg.chromeScale);
-        ui.text(W - padX, padY + boxH + 2, currentViewName(st), viewFont, hex(0x93a3b4, 150), Face::BODY, Align::RIGHT);
     }
     // List items: the row pitch is the height of the rom name plus a gap, so the
     // number of lines follows the text size (see listRowH/listLines).
@@ -4040,8 +4307,9 @@ static void drawUI(const AppConfig& cfg, AppState& st, UI& ui, double dt, const 
                 infoArea = stl.infoArea;
             }
         }
-            // Only draw list items if not in grid or horizontal view or if there are no ROMs
-            if ((!st.gridView || st.roms.empty()) && !st.horizontalView) {
+            // Only draw list items if not in grid, horizontal or cover flow view
+            // or if there are no ROMs
+            if ((!st.gridView || st.roms.empty()) && !st.horizontalView && !st.coverFlowView) {
                 uint32_t listColor = cfg.themeLayout.listTextColor;
                 if (st.curSysConfig) {
                     auto sysIt = cfg.systemThemeLayouts.find(st.curSysConfig->name);
@@ -4140,8 +4408,8 @@ static void drawUI(const AppConfig& cfg, AppState& st, UI& ui, double dt, const 
                 }
             SDL_RenderSetClipRect(ui.getRenderer(), nullptr);
             // Cover art for the selected rom, plus the gamelist metadata under it
-            // (only when NOT in grid or horizontal view).
-            if (st.curSysConfig && !st.gridView && !st.horizontalView) {
+            // (only in the list view: the strip and the fan draw their own art).
+            if (st.curSysConfig && !st.gridView && !st.horizontalView && !st.coverFlowView) {
                 bool shadowOn = cfg.themeLayout.shadowEnabled;
                 int shadowOff = cfg.themeLayout.shadowOffset;
                 if (st.curSysConfig) {
@@ -4410,7 +4678,45 @@ if (shadowOn) {
         // that can actually be read - and the neighbours stay bare.
         int selTitleSz = clampi(fontPx(cfg, 0.055, cfg.titleScale), 12, 28);
         bool onlySelLabels = cfg.stripLabelsSelectedOnly;
-        int selTitleAreaH = ui.textH(selTitleSz, Face::BODY) + 4;
+        int titleLineH = ui.textH(selTitleSz, Face::BODY);
+        // A title too wide for the whole strip (compound titles like
+        // "Samurai Shodown V Special / Samurai Spirits Zero Special (set 1)") is
+        // broken into two centred lines instead of being ellipsised. The font
+        // shrinks only as far as needed for both lines to fit, and the label band
+        // reserves two lines so the covers make room for them.
+        auto titleSplit = [&](const std::string& t, int sz, int maxW,
+                              std::string& a, std::string& b) {
+            int best = -1, bestScore = 0x7fffffff;
+            for (size_t i = 1; i < t.size(); ++i) {
+                if (t[i] != ' ') continue;   // ASCII space: safe UTF-8 boundary
+                int wa = ui.textW(t.substr(0, i), sz, Face::BODY);
+                int wb = ui.textW(t.substr(i + 1), sz, Face::BODY);
+                if (wa > maxW || wb > maxW) continue;
+                int score = std::abs(wa - wb);
+                char cut = t[i - 1];
+                if (cut == ':' || cut == '/' || cut == '-') score /= 2;  // prefer subtitle breaks
+                if (score < bestScore) { bestScore = score; best = (int)i; }
+            }
+            if (best < 0) return false;
+            a = t.substr(0, best);
+            b = t.substr(best + 1);
+            return true;
+        };
+        bool titleWrapped = false;
+        int titleWrapSz = selTitleSz;
+        if (onlySelLabels && totalItems > 0) {
+            std::string a, b;
+            std::string curTitle = romLabel(st, st.roms[st.idx], cfg);
+            for (int sz = selTitleSz; sz > 9; --sz) {
+                if (ui.textW(curTitle, sz, Face::BODY) > hW - 4 &&
+                    titleSplit(curTitle, sz, hW - 4, a, b)) {
+                    titleWrapped = true;
+                    titleWrapSz = sz;
+                    break;
+                }
+            }
+        }
+        int selTitleAreaH = (titleWrapped ? 2 * ui.textH(titleWrapSz, Face::BODY) : titleLineH) + 4;
         uint32_t hColor = cfg.themeLayout.romListTextColor;
         if (st.curSysConfig) {
             auto sysIt = cfg.systemThemeLayouts.find(st.curSysConfig->name);
@@ -4572,8 +4878,22 @@ if (shadowOn) {
                              st.titleOldText.c_str(), st.titleText.c_str());
             auto drawTitle = [&](const std::string& text, Uint8 alpha) {
                 if (text.empty() || alpha == 0) return;
-                ui.textFit(anchorX, titleY, boxW, text, selTitleSz, hex(hColor, alpha),
-                           Face::BODY, Align::CENTER);
+                std::string l1, l2;
+                int sz = selTitleSz;
+                bool wrapped = false;
+                for (int s = selTitleSz; s > 9; --s) {
+                    if (ui.textW(text, s, Face::BODY) <= boxW) { sz = s; break; }
+                    if (titleSplit(text, s, boxW, l1, l2)) { sz = s; wrapped = true; break; }
+                }
+                if (wrapped) {
+                    ui.textFit(anchorX, titleY - ui.textH(sz, Face::BODY), boxW, l1, sz, hex(hColor, alpha),
+                               Face::BODY, Align::CENTER);
+                    ui.textFit(anchorX, titleY, boxW, l2, sz, hex(hColor, alpha),
+                               Face::BODY, Align::CENTER);
+                } else {
+                    ui.textFit(anchorX, titleY, boxW, text, sz, hex(hColor, alpha),
+                               Face::BODY, Align::CENTER);
+                }
             };
             if (st.titleFade < 1.0f) {
                 Uint8 oldAlpha = (Uint8)clampi((int)(255.0f * (1.0f - st.titleFade)), 0, 255);
@@ -4807,6 +5127,286 @@ if (shadowOn) {
             SDL_RenderSetClipRect(ui.getRenderer(), nullptr);
         }
     }
+    // Cover flow view: one title at a time. The selected cover stands upright in
+    // the middle, its neighbours fan out to either side - each rolled a few more
+    // degrees and scaled a little smaller - and the centre cover mirrors into a
+    // faded reflection on the floor line it stands on. The fan runs on the strip's
+    // scroll state: scrollX is the first slot of the window, scrollAnimX the eased
+    // position, and the selection is always the middle slot.
+    if (st.mode == AppState::Mode::RomList && st.coverFlowView && st.roms.size() > 0) {
+        CoverFlowGeom g = coverFlowGeom(cfg, st.curSysConfig, viewSettings(st));
+        int total = (int)st.roms.size();
+        int visible = 2 * g.sides + 1;
+        bool cyclic = g.wrap && total > visible;
+
+        // Ease the fan toward the target scroll position, the same way the strip
+        // slides: the covers move continuously, the numbers do not.
+        if (st.scrollAnimating) {
+            const float speed = 9.0f;
+            float diff = (float)st.scrollX - st.scrollAnimX;
+            if (std::fabs(diff) < 0.02f) {
+                if (cyclic) st.scrollX = wrapIndex(st.scrollX, total);
+                st.scrollAnimX = (float)st.scrollX;
+                st.scrollAnimating = false;
+            } else {
+                st.scrollAnimX += diff * (1.0f - std::exp(-speed * (float)dt));
+            }
+        }
+
+        struct FlowCard {
+            int rom;
+            float d;            // signed distance from the centre, in slot units
+            float x[4], y[4];   // top-left, top-right, bottom-right, bottom-left
+            float ry[4];        // the same four corners mirrored into the floor
+            float u[4], v[4];
+            float left, right;  // horizontal extent, for the clip rect
+            float bright;
+        };
+
+        float centerPos = st.scrollAnimX + (float)g.sides;   // continuous index at the centre
+        int cx = (int)g.area.x + (int)g.area.w / 2;
+        int floorY = g.bandTop + g.maxH;                     // every cover stands on this line
+        const float yawMax = (float)g.yaw * (float)M_PI / 180.0f;
+        const float eyeH = (float)g.maxH * 0.5f;             // height of the viewer above the floor
+        const int quadIdx[6] = {0, 1, 2, 0, 2, 3};
+
+        auto persp = [&](float z) { return g.persp / (g.persp + z); };
+
+        // A cover at slot distance d is hinged at the edge tucked behind the
+        // selected one and swings outwards - the further out, the more turned, up
+        // to one slot - so its outer edge is nearer than its inner edge and the two
+        // project to different heights and widths. That trapezoid, the neighbour
+        // leaning in towards the middle instead of away from it, is the cover-flow
+        // look: the covers never rotate in plane.
+        auto cardQuad = [&](int romIdx, float d) {
+            float ad = std::fabs(d);
+            float yaw = yawMax * std::min(ad / 0.5f, 1.0f);   // turn, as a magnitude
+            float cyaw = std::cos(yaw), syaw = std::sin(yaw);
+
+            // The neighbour sits gap away from the centre; every cover beyond it adds
+            // stack more, so the fan crowds rather than spreads.
+            float xc = ad < 1.0f ? d * (float)g.gap
+                                 : (d > 0.0f ? 1.0f : -1.0f) *
+                                   (float)(g.gap + (int)std::lround((ad - 1.0f) * (double)g.stack));
+            float zc = (xc * xc) / (2.0f * g.arc);
+
+            float w = (float)g.maxW, h = (float)g.maxH;
+            SDL_Texture* tex = st.curSysConfig ? st.covers.loadCover(*st.curSysConfig, st.roms[romIdx])
+                                               : nullptr;
+            if (tex) {
+                uint32_t hsh = fnv1a(st.curSysConfig->name) * 131u + fnv1a(st.roms[romIdx]);
+                int tw = st.covers.texW.count(hsh) ? st.covers.texW[hsh] : 1;
+                int th = st.covers.texH.count(hsh) ? st.covers.texH[hsh] : 1;
+                // Fill the band's height; only art wider than the box is scaled
+                // down by width instead.
+                float s = (float)g.maxH / (float)th;
+                if ((double)tw * s > (double)g.maxW) s = (float)g.maxW / (float)tw;
+                w = (float)tw * s;
+                h = (float)th * s;
+            }
+
+            float hw = w / 2.0f;
+            float sgn = d >= 0.0f ? 1.0f : -1.0f;            // which way the card faces out
+            float zIn  = zc + hw * syaw;                     // inner edge: behind the centre cover
+            float zOut = zc - hw * syaw;                     // outer edge: swung towards the viewer
+            float sIn = persp(zIn), sOut = persp(zOut);
+            float xIn  = (float)cx + (xc - sgn * hw * cyaw) * sIn;
+            float xOut = (float)cx + (xc + sgn * hw * cyaw) * sOut;
+            float hIn = h * sIn, hOut = h * sOut;
+            // The fan stands on one floor plane, so the edge that is further back
+            // sits higher on the screen and the nearer edge dips below the floor
+            // line. No side cover may rise above the top of the band, though: a
+            // cover whose near edge would poke over it is slid down instead, which
+            // is what makes the fan read as covers standing on a floor the selected
+            // one sits on (the selected cover, d = 0, needs no sliding).
+            float botIn  = (float)floorY + eyeH * (sIn - 1.0f);
+            float botOut = (float)floorY + eyeH * (sOut - 1.0f);
+            float slide = (float)g.bandTop - (botOut - hOut);
+            if (slide > 0.0f) { botIn += slide; botOut += slide; }
+
+            // Corners are always listed left to right so the two triangles wind the
+            // same way on both sides of the fan. The artwork's own left edge is the
+            // edge at the smaller screen x whichever side of the fan the card is on,
+            // because the yaw only foreshortens it, never mirrors it.
+            bool leftIsInner = d >= 0.0f;
+            float xL = leftIsInner ? xIn : xOut, xR = leftIsInner ? xOut : xIn;
+            float hL = leftIsInner ? hIn : hOut, hR = leftIsInner ? hOut : hIn;
+            float bL = leftIsInner ? botIn : botOut, bR = leftIsInner ? botOut : botIn;
+            const float uL = 0.0f, uR = 1.0f;
+
+            FlowCard c{romIdx, d, {xL, xR, xR, xL},
+                       {bL - hL, bR - hR, bR, bL},
+                       {bL + hL * kReflectionRatio, bR + hR * kReflectionRatio, bR, bL},
+                       {uL, uR, uR, uL}, {0.0f, 0.0f, 1.0f, 1.0f},
+                       std::min(xL, xR), std::max(xL, xR),
+                       ad < 0.5f ? 1.0f : std::max(0.30f, 0.62f - 0.08f * (ad - 0.5f))};
+            return c;
+        };
+
+        std::vector<FlowCard> cards;
+        int firstSlot = (int)std::floor(centerPos) - g.sides - 1;
+        int lastSlot  = (int)std::ceil(centerPos) + g.sides + 1;
+        for (int slot = firstSlot; slot <= lastSlot; ++slot) {
+            if (!cyclic && (slot < 0 || slot >= total)) continue;
+            int romIdx = cyclic ? wrapIndex(slot, total) : slot;
+            cards.push_back(cardQuad(romIdx, (float)slot - centerPos));
+        }
+        // Outermost covers first so the ones nearer the centre overlap them.
+        std::sort(cards.begin(), cards.end(), [](const FlowCard& a, const FlowCard& b) {
+            return std::fabs(a.d) > std::fabs(b.d);
+        });
+
+        uint32_t flowColor = cfg.themeLayout.romListTextColor;
+        if (st.curSysConfig) {
+            auto sysIt = cfg.systemThemeLayouts.find(st.curSysConfig->name);
+            if (sysIt != cfg.systemThemeLayouts.end()) flowColor = sysIt->second.romListTextColor;
+        }
+        SDL_Rect fanClip{(int)g.area.x, g.bandTop - 8,
+                         (int)g.area.w, g.maxH + g.fanDepth + 8};
+        SDL_RenderSetClipRect(ui.getRenderer(), &fanClip);
+
+        auto drawQuad = [&](const FlowCard& c, SDL_Texture* tex, bool mirrored) {
+            SDL_Vertex vv[4];
+            float ty[4];
+            for (int i = 0; i < 4; ++i) {
+                ty[i] = mirrored ? c.ry[i] : c.y[i];
+                vv[i].position.x = c.x[i];
+                vv[i].position.y = ty[i];
+                Uint8 dim = (Uint8)std::lround(255.0f * c.bright);
+                vv[i].color.r = dim; vv[i].color.g = dim; vv[i].color.b = dim; vv[i].color.a = 255;
+                vv[i].tex_coord.x = c.u[i];
+                // The mirrored bitmap is already flipped, so the card's own top row
+                // lands at the bottom of the reflection.
+                vv[i].tex_coord.y = mirrored ? 1.0f - c.v[i] : c.v[i];
+            }
+            if (SDL_RenderGeometry(ui.getRenderer(), tex, vv, 4, quadIdx, 6) != 0) {
+                // No geometry support: fall back to the upright bounding box.
+                if (!tex) return;
+                float top = std::min(std::min(ty[0], ty[1]), std::min(ty[2], ty[3]));
+                float bot = std::max(std::max(ty[0], ty[1]), std::max(ty[2], ty[3]));
+                SDL_Rect rc{(int)std::lround(c.left), (int)std::lround(top),
+                            (int)std::lround(c.right - c.left), (int)std::lround(bot - top)};
+                SDL_RenderCopy(ui.getRenderer(), tex, nullptr, &rc);
+            }
+        };
+
+        for (const FlowCard& c : cards) {
+            SDL_Texture* tex = st.curSysConfig ? st.covers.loadCover(*st.curSysConfig, st.roms[c.rom])
+                                               : nullptr;
+            if (tex) {
+                drawQuad(c, tex, false);
+            } else {
+                // No artwork for this title: a plain card, same shape as the rest.
+                SDL_Vertex vv[4];
+                uint32_t col = (c.rom == st.idx) ? cfg.highlightColor : 0x394453;
+                for (int i = 0; i < 4; ++i) {
+                    vv[i].position.x = c.x[i];
+                    vv[i].position.y = c.y[i];
+                    vv[i].color.r = (Uint8)((col >> 16) & 0xFF);
+                    vv[i].color.g = (Uint8)((col >> 8) & 0xFF);
+                    vv[i].color.b = (Uint8)(col & 0xFF);
+                    vv[i].color.a = 255;
+                    vv[i].tex_coord.x = vv[i].tex_coord.y = 0.0f;
+                }
+                if (SDL_RenderGeometry(ui.getRenderer(), nullptr, vv, 4, quadIdx, 6) != 0)
+                    ui.box((int)c.left, (int)c.y[0], (int)(c.right - c.left), (int)(c.y[3] - c.y[0]),
+                           hex(0x1A232E), hex(cfg.highlightColor), 1);
+                int noArtSz = clampi(fontPx(cfg, 0.040, cfg.titleScale), 10, 22);
+                ui.textFit((int)std::lround((c.left + c.right) / 2.0),
+                           (int)std::lround((c.y[0] + c.y[3]) / 2.0),
+                           (int)(c.right - c.left) - 10,
+                           romLabel(st, st.roms[c.rom], cfg), noArtSz,
+                           hex(c.rom == st.idx ? cfg.highlightColor : flowColor),
+                           Face::DISPLAY, Align::CENTER);
+            }
+            // A hair of shadow along each cover's own bottom edge keeps the reflection
+            // from reading as a continuation of the artwork. It is drawn in the same
+            // painter order as the cards, so an inner cover hides its neighbour's line.
+            SDL_Vertex lv[4];
+            lv[0].position.x = c.x[3]; lv[0].position.y = c.y[3] - 1.0f;
+            lv[1].position.x = c.x[2]; lv[1].position.y = c.y[2] - 1.0f;
+            lv[2].position.x = c.x[2]; lv[2].position.y = c.y[2] + 0.5f;
+            lv[3].position.x = c.x[3]; lv[3].position.y = c.y[3] + 0.5f;
+            for (int i = 0; i < 4; ++i) {
+                lv[i].color.r = 0; lv[i].color.g = 0; lv[i].color.b = 0; lv[i].color.a = 110;
+                lv[i].tex_coord.x = lv[i].tex_coord.y = 0.0f;
+            }
+            if (SDL_RenderGeometry(ui.getRenderer(), nullptr, lv, 4, quadIdx, 6) != 0)
+                ui.rect((int)c.left, (int)std::lround(c.y[3]), (int)(c.right - c.left) + 1, 1,
+                        hex(0x000000, 90));
+        }
+
+        // Reflections. Each cover mirrors into the floor it stands on; the mirrored
+        // bitmap is built once per cover and already fades out towards its bottom,
+        // so the vertex colour only carries the dimming of the side covers.
+        for (const FlowCard& c : cards) {
+            uint32_t hsh = st.curSysConfig ? fnv1a(st.curSysConfig->name) * 131u + fnv1a(st.roms[c.rom]) : 0u;
+            int rw = 0, rh = 0;
+            SDL_Texture* refl = st.covers.reflection(hsh, rw, rh);
+            if (refl && rw > 0 && rh > 0) drawQuad(c, refl, true);
+        }
+
+        // The selected cover: upright, full brightness, and the star badge if marked.
+        FlowCard sel = cardQuad(st.idx, 0.0f);
+        if (isFavorite(st, st.roms[st.idx])) {
+            int sr = clampi((int)(sel.y[3] - sel.y[0]) * 0.11f, 4, 9);
+            int sx = (int)std::lround(sel.x[0]) + sr + 3;
+            int sy = (int)std::lround(sel.y[0]) + sr + 3;
+            drawFilledCircle(ui, sx, sy, sr + 1, hex(0x141a22, 190));
+            drawStar(ui, sx, sy, sr, hex(cfg.highlightColor, 240));
+        }
+        SDL_RenderSetClipRect(ui.getRenderer(), nullptr);
+
+        // Caption: just the title. Where the title sits in the system - index/total,
+        // year, genre - is read out in the header now, so this line only has to fit
+        // between the reflections and the hint bar.
+        int titleSz = clampi(fontPx(cfg, 0.052, cfg.titleScale), 12, 26);
+        int titleH = ui.textH(titleSz, Face::DISPLAY);
+        int titleY = g.captionY;
+        if (titleY + titleH > cfg.logicalH - g.hintReserve)
+            titleY = cfg.logicalH - g.hintReserve - titleH;
+        if (titleY < floorY + 2) titleY = floorY + 2;
+        std::string title = romLabel(st, st.roms[st.idx], cfg);
+        ui.textFit(cx, titleY, (int)g.area.w - 8, title, titleSz, hex(flowColor),
+                   Face::DISPLAY, Align::CENTER);
+
+        // Arrows at the ends of the fan when the list runs past it.
+        uint32_t arrowCol = cfg.themeLayout.arrowColor;
+        if (st.curSysConfig) {
+            auto sysIt = cfg.systemThemeLayouts.find(st.curSysConfig->name);
+            if (sysIt != cfg.systemThemeLayouts.end()) arrowCol = sysIt->second.arrowColor;
+        }
+        int arrowFont = clampi(fontPx(cfg, 0.03, cfg.chromeScale), 10, 20);
+        int arrowY = floorY - g.maxH / 2;
+        bool moreLeft = cyclic || st.idx > 0;
+        bool moreRight = cyclic || st.idx < total - 1;
+        // A dark backing so the glyph still reads where a cover runs to the edge.
+        // ui.text takes the top of the glyph, so lift both by half a line to keep
+        // them level with the middle of the fan.
+        int arrowTop = arrowY - arrowFont / 2;
+        if (moreLeft) {
+            ui.rect((int)g.area.x, arrowTop - 2, 13, arrowFont + 4, hex(0x0b0f14, 120));
+            ui.text((int)g.area.x + 2, arrowTop, "<", arrowFont, hex(arrowCol, 210), Face::BODY, Align::LEFT);
+        }
+        if (moreRight) {
+            ui.rect((int)g.area.x + (int)g.area.w - 13, arrowTop - 2, 13, arrowFont + 4, hex(0x0b0f14, 120));
+            ui.text((int)g.area.x + (int)g.area.w - 2, arrowTop, ">", arrowFont, hex(arrowCol, 210),
+                    Face::BODY, Align::RIGHT);
+        }
+
+        if (getenv("LAUNCHER_DEBUG")) {
+            std::fprintf(stderr, "coverflow: sides=%d yaw=%d gap=%d stack=%d box=%dx%d "
+                                 "band=%d caption=%d depth=%d anim=%.2f target=%d cards=%zu\n",
+                         g.sides, g.yaw, g.gap, g.stack, g.maxW, g.maxH,
+                         g.bandTop, g.captionY, g.fanDepth, st.scrollAnimX, st.scrollX, cards.size());
+            for (const FlowCard& c : cards)
+                std::fprintf(stderr, "  card d=%+.2f x=[%.1f,%.1f] hL=%.1f hR=%.1f "
+                                     "bot=%.1f/%.1f bright=%.2f\n",
+                             c.d, c.x[0], c.x[1], c.y[3] - c.y[0], c.y[2] - c.y[1],
+                             c.y[3], c.y[2], c.bright);
+        }
+    }
+
     // A favourites filter can leave a system with nothing to list; without a word
     // on the screen the panel would just be wallpaper and the hint bar.
     if (st.mode == AppState::Mode::RomList && st.roms.empty() && !st.allRoms.empty()) {
@@ -4830,6 +5430,72 @@ if (shadowOn) {
     drawKeyHints(ui, cfg, st, W, H);
 }
 
+// Opens a system's rom view from the strip: the rom list, the view mode the
+// player last used in that system, the favourites filter, and the title the
+// cursor was on. Shared by SELECT on the strip and by start-up: with
+// [launch] exec = 1 the emulator replaces the launcher process, so coming back
+// from a game means a fresh process that has to restore the view straight from
+// resume.ini rather than showing the systems screen and injecting a synthetic
+// SELECT to walk back into it.
+static void enterRomView(AppState& st, AppConfig& cfg, int sysIdx) {
+    if (sysIdx < 0 || sysIdx >= (int)st.systems.size()) return;
+    st.idx = sysIdx;
+    st.curSystem = st.systems[sysIdx];
+    st.curSysConfig = &cfg.systems.at(st.curSystem);
+    st.roms = getRoms(joinPath(st.baseDir, st.curSystem), *st.curSysConfig);
+    st.allRoms = st.roms;   // the filter below narrows st.roms, never this
+    st.meta = gameListFor(st.baseDir, st.curSystem);
+    st.covers.meta = &st.meta;
+    st.descFade = 1.0f;
+    st.descKey.clear();
+    st.descText.clear();
+    st.descOldText.clear();
+    st.covers.romsDir = st.baseDir;
+    st.mode = AppState::Mode::RomList;
+    st.sysIdx = sysIdx;
+    // The view the player was last using in this system wins over the
+    // config.ini default; an explicit View-panel choice wins over that.
+    auto vit = st.viewCfg.find(st.curSystem);
+    auto sit = st.selBySystem.find(st.curSystem);
+    int mode = st.curSysConfig->coverFlowView ? 3
+             : (st.curSysConfig->gridView ? 1 : (st.curSysConfig->horizontalView ? 0 : 2));
+    if (sit != st.selBySystem.end() && sit->second.view >= 0) mode = sit->second.view;
+    if (vit != st.viewCfg.end() && vit->second.set) mode = vit->second.mode;
+    // The fan's side count and the list's wrap setting travel with the system in
+    // resume.ini as well, so a cover flow set up once looks the same next time.
+    if (sit != st.selBySystem.end()) {
+        if (sit->second.sides > 0) viewSettings(st).sides = sit->second.sides;
+        if (sit->second.wrap >= 0) viewSettings(st).wrap = sit->second.wrap;
+    }
+    st.coverFlowView = mode == 3;
+    st.horizontalView = mode == 0;
+    st.gridView = mode == 1;
+    st.scrollX = 0;
+    st.scrollY = 0;
+    st.hSelected = 0;
+    st.gridCol = 0;
+    st.gridRow = 0;
+    st.scrollAnimX = 0.0f;
+    st.scrollAnimating = false;
+    st.tileZoom.clear();
+    // Re-open on the title they left, not at the top of the list.
+    int start = 0;
+    if (sit != st.selBySystem.end() && !st.roms.empty())
+        start = std::clamp(sit->second.idx, 0, (int)st.roms.size() - 1);
+    // The system's SHOW filter (all titles or only the marked favourites)
+    // travels in resume.ini with the rest of its view state.
+    viewSettings(st).fav = (sit != st.selBySystem.end()) ? sit->second.fav : 0;
+    if (viewSettings(st).fav > 0) {
+        st.idx = start;
+        applyRomFilter(cfg, st);
+    } else {
+        gotoRomIndex(st, cfg, start);
+    }
+    if (getenv("LAUNCHER_DEBUG"))
+        std::fprintf(stderr, "enter %s: %d titles, selection %d\n",
+                     st.curSystem.c_str(), (int)st.roms.size(), st.idx);
+}
+
 // Update UI state based on input
 static void updateUI(AppState& st, const InputFrame& in, AppConfig& cfg, UI& ui) {
     if (!in.any()) return;
@@ -4841,6 +5507,7 @@ static void updateUI(AppState& st, const InputFrame& in, AppConfig& cfg, UI& ui)
             st.idx = st.sysIdx;
             st.curSysConfig = nullptr;
             st.gridView = false;
+            st.coverFlowView = false;
             st.horizontalView = st.curSysConfig ? st.curSysConfig->horizontalView : true;
             st.scrollY = 0;
             st.gridCol = 0;
@@ -4858,11 +5525,13 @@ static void updateUI(AppState& st, const InputFrame& in, AppConfig& cfg, UI& ui)
         return;
     }
     if (in.gridToggle) {
+        if (getenv("LAUNCHER_DEBUG"))
+            std::fprintf(stderr, "view: cycle key\n");
         // X cycles the views quickly: strip <-> grid on the systems screen,
         // horizontal -> grid -> list in a rom list. Selecting the View panel
         // (Select) is where the view type and its element counts are configured.
         ViewSettings v = effectiveViewSettings(cfg, st, ui);
-        int n = st.mode == AppState::Mode::Systems ? 2 : 3;
+        int n = st.mode == AppState::Mode::Systems ? 2 : 4;
         v.mode = wrapIndex(v.mode + 1, n);
         applyViewSettings(cfg, st, v);
         return;
@@ -4897,6 +5566,13 @@ static void updateUI(AppState& st, const InputFrame& in, AppConfig& cfg, UI& ui)
                 st.scrollY = std::clamp(st.scrollY + dir, 0, std::max(0, totalRows - 1));
                 st.gridRow = dir > 0 ? st.visibleRows - 1 : 0;
                 st.idx = std::min((st.scrollY + st.gridRow) * cols + st.gridCol, total - 1);
+            } else if (st.coverFlowView) {
+                CoverFlowGeom g = coverFlowGeom(cfg, st.curSysConfig, viewSettings(st));
+                int visible = 2 * g.sides + 1;
+                if (g.wrap && total > visible) st.scrollX += dir * visible;
+                else st.scrollX = std::clamp(st.scrollX + dir * visible, -g.sides, total - 1 - g.sides);
+                st.scrollAnimating = true;
+                st.idx = wrapIndex(st.scrollX + g.sides, total);
             } else if (st.horizontalView) {
                 HorizontalLayout hl = horizontalLayout(cfg, st.curSysConfig, viewSettings(st));
                 int visible = std::min(hl.tiles, total);
@@ -4914,52 +5590,7 @@ static void updateUI(AppState& st, const InputFrame& in, AppConfig& cfg, UI& ui)
     }
     if (in.select) {
         if (st.mode == AppState::Mode::Systems) {
-            st.curSystem = st.systems[st.idx];
-            st.curSysConfig = &cfg.systems.at(st.curSystem);
-            st.roms = getRoms(joinPath(st.baseDir, st.curSystem), *st.curSysConfig);
-            st.allRoms = st.roms;   // the filter below narrows st.roms, never this
-            st.meta = gameListFor(st.baseDir, st.curSystem);
-            st.covers.meta = &st.meta;
-            st.descFade = 1.0f;
-            st.descKey.clear();
-            st.descText.clear();
-            st.descOldText.clear();
-            st.covers.romsDir = st.baseDir;
-            st.mode = AppState::Mode::RomList;
-            st.sysIdx = st.idx;
-            // The view the player was last using in this system wins over the
-            // config.ini default; an explicit View-panel choice wins over that.
-            auto vit = st.viewCfg.find(st.curSystem);
-            auto sit = st.selBySystem.find(st.curSystem);
-            int mode = st.curSysConfig->gridView ? 1 : (st.curSysConfig->horizontalView ? 0 : 2);
-            if (sit != st.selBySystem.end() && sit->second.view >= 0) mode = sit->second.view;
-            if (vit != st.viewCfg.end() && vit->second.set) mode = vit->second.mode;
-            st.horizontalView = mode == 0;
-            st.gridView = mode == 1;
-            st.scrollX = 0;
-            st.scrollY = 0;
-            st.hSelected = 0;
-            st.gridCol = 0;
-            st.gridRow = 0;
-            st.scrollAnimX = 0.0f;
-            st.scrollAnimating = false;
-            st.tileZoom.clear();
-            // Re-open on the title they left, not at the top of the list.
-            int start = 0;
-            if (sit != st.selBySystem.end() && !st.roms.empty())
-                start = std::clamp(sit->second.idx, 0, (int)st.roms.size() - 1);
-            // The system's SHOW filter (all titles or only the marked favourites)
-            // travels in resume.ini with the rest of its view state.
-            viewSettings(st).fav = (sit != st.selBySystem.end()) ? sit->second.fav : 0;
-            if (viewSettings(st).fav > 0) {
-                st.idx = start;
-                applyRomFilter(cfg, st);
-            } else {
-                gotoRomIndex(st, cfg, start);
-            }
-            if (getenv("LAUNCHER_DEBUG"))
-                std::fprintf(stderr, "enter %s: %d titles, selection %d\n",
-                             st.curSystem.c_str(), (int)st.roms.size(), st.idx);
+            enterRomView(st, cfg, st.idx);
         } else if (!st.roms.empty()) {
             // A on a rom: the main loop starts the game and waits for it to end.
             st.playRequested = true;
@@ -5059,6 +5690,7 @@ static void updateUI(AppState& st, const InputFrame& in, AppConfig& cfg, UI& ui)
         return;
     } else if (st.mode == AppState::Mode::RomList) {
         if (in.home && !st.roms.empty()) {
+            if (st.coverFlowView) { centerCoverFlow(st, cfg, 0); return; }
             st.idx = 0;
             st.scrollY = 0;
             st.gridRow = 0;
@@ -5073,6 +5705,7 @@ static void updateUI(AppState& st, const InputFrame& in, AppConfig& cfg, UI& ui)
             st.scrollAnimX = 0.0f;
             st.scrollAnimating = false;
         } else if (in.end_ && !st.roms.empty()) {
+            if (st.coverFlowView) { centerCoverFlow(st, cfg, (int)st.roms.size() - 1); return; }
             st.idx = (int)st.roms.size() - 1;
             // Recalculate grid position from idx
             int colsPerScreen = st.gridCols;
@@ -5123,6 +5756,36 @@ static void updateUI(AppState& st, const InputFrame& in, AppConfig& cfg, UI& ui)
         // Calculate idx from grid position
         st.idx = (st.scrollY * colsPerScreen) + (st.gridRow * colsPerScreen) + st.gridCol;
         if (st.idx >= (int)st.roms.size()) st.idx = st.roms.size() - 1;
+    } else if (st.mode == AppState::Mode::RomList && st.coverFlowView && st.roms.size() > 0) {
+        // The fan has one slot, so left/right (and up/down, for players who think
+        // of it as a list) step to the neighbouring title and the whole fan slides.
+        int total = (int)st.roms.size();
+        CoverFlowGeom g = coverFlowGeom(cfg, st.curSysConfig, viewSettings(st));
+        int visible = 2 * g.sides + 1;
+        bool cyclic = g.wrap && total > visible;
+
+        int step = 0;
+        if (in.dx > 0.5f) step = 1;
+        else if (in.dx < -0.5f) step = -1;
+        else if (in.dy > 0.5f) step = 1;
+        else if (in.dy < -0.5f) step = -1;
+        if (step == 0) return;
+
+        int newScroll = st.scrollX + step;
+        // The window may hang over either end of the list as long as the middle slot
+        // is a real title; the slots that fall off are simply not drawn.
+        if (cyclic || (newScroll >= -g.sides && newScroll <= total - 1 - g.sides)) {
+            st.scrollX = newScroll;
+            st.scrollAnimating = true;
+            if (st.curSysConfig) {
+                for (int j = newScroll - 1; j <= newScroll + visible + 1; ++j) {
+                    if (!cyclic && (j < 0 || j >= total)) continue;
+                    st.covers.loadCover(*st.curSysConfig, st.roms[wrapIndex(j, total)]);
+                }
+            }
+        }
+        st.hSelected = g.sides;
+        st.idx = wrapIndex(st.scrollX + g.sides, total);
     } else if (st.mode == AppState::Mode::RomList && st.horizontalView && st.roms.size() > 0) {
         // Horizontal view navigation. scrollX changes immediately; drawUI animates
         // scrollAnimX toward it, so repeats never wait on the animation.
@@ -5553,25 +6216,24 @@ int main(int argc, char** argv) {
     }
     // --system <name>: headless shortcut into a system's rom view, so one view can
     // be snapshotted without walking the strip first.
+    //
+    // The same path is what brings the player back after a game. With
+    // [launch] exec = 1 RetroArch replaces the launcher process, so exiting an
+    // emulator means a fresh launcher instance here, and resume.ini names the
+    // system whose rom list it was on. Entering that view directly - instead of
+    // injecting a synthetic SELECT two frames in - means the first frame drawn is
+    // already the title list rather than a flash of the systems strip.
+    int openIdx = -1;
     if (!startSystem.empty()) {
-        for (size_t i = 0; i < appState.systems.size(); i++) {
-            if (ciEq(appState.systems[i], startSystem)) {
-                appState.idx = (int)i;
-                injects.push_back({2, "select"});
-                break;
-            }
-        }
+        for (size_t i = 0; i < appState.systems.size(); i++)
+            if (ciEq(appState.systems[i], startSystem)) { openIdx = (int)i; break; }
     } else if (appState.resumeInRoms) {
-        for (size_t i = 0; i < appState.systems.size(); i++) {
-            if (ciEq(appState.systems[i], appState.resumeSystem)) {
-                appState.idx = (int)i;
-                injects.push_back({2, "select"});
-                if (getenv("LAUNCHER_DEBUG"))
-                    std::fprintf(stderr, "resume: reopening %s\n", appState.resumeSystem.c_str());
-                break;
-            }
-        }
+        for (size_t i = 0; i < appState.systems.size(); i++)
+            if (ciEq(appState.systems[i], appState.resumeSystem)) { openIdx = (int)i; break; }
+        if (openIdx >= 0 && getenv("LAUNCHER_DEBUG"))
+            std::fprintf(stderr, "resume: reopening %s\n", appState.resumeSystem.c_str());
     }
+    if (openIdx >= 0) enterRomView(appState, cfg, openIdx);
 
     UI ui;
     ui.init(ren, baseDir);
@@ -5772,6 +6434,8 @@ int main(int argc, char** argv) {
             else if (inj.key == "down" && !synth.select) in.dy = 1.0f;
             else if (inj.key == "left" && !synth.select) in.dx = -1.0f;
             else if (inj.key == "right" && !synth.select) in.dx = 1.0f;
+            else if (inj.key == "pageup") in.pageLeft = true;
+            else if (inj.key == "pagedown") in.pageRight = true;
             else if (inj.key == "volu") in.volUp = true;
             else if (inj.key == "voldown") in.volDown = true;
             else if (inj.key == "briup") in.briUp = true;
@@ -5949,16 +6613,12 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "launch: %s\n", launchCommandLine(cfg.launch, gi, padInfo(pad)).c_str());
             Uint64 tLaunch = SDL_GetPerformanceCounter();
             releaseViewMemory(appState);
-            // The launcher's loop is blocked while the emulator runs, so a small
-            // listener keeps the pad reachable: select + d-pad up/down still moves
-            // the mixer level, select + d-pad left/right the backlight, and the OSS
-            // driver reads the new volume.ini as the game writes its next audio
-            // block.
-            std::atomic<bool> padStop{false};
-            std::thread padVol(padLevelLoop, std::ref(pad), std::ref(cfg), std::ref(padStop));
+            // The pad belongs to the emulator while it runs. select + d-pad
+            // up/down (mixer) and select + d-pad left/right (backlight) are answered
+            // by the resident ngmenu daemon, which stays up for the whole game -
+            // the launcher cannot, because with [launch] exec = 1 RetroArch
+            // replaces this process.
             int code = launchGame(cfg.launch, gi, padInfo(pad));
-            padStop.store(true);
-            if (padVol.joinable()) padVol.join();
             double secs = (double)(SDL_GetPerformanceCounter() - tLaunch) / freq;
             std::printf("launch %s/%s -> %d (%.2f s)\n", gi.system.c_str(), gi.name.c_str(), code, secs);
             appState.lastLaunchCode = code;
