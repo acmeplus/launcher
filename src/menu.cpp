@@ -885,7 +885,7 @@ void Menu::refreshNetworkCard() {
         subPanel.subtitle = nets.empty() ? "" : nets[netIndex].ssid;
         subPanel.keyboard = true;
         subPanel.width = 0.52f;
-        subPanel.hint = "DPAD KEY  A TYPE  B DONE";
+        subPanel.hint = "DPAD KEY  A TYPE  Y DEL  X SHIFT  B DONE";
         return;
     }
 
@@ -927,16 +927,25 @@ void Menu::refreshNetworkCard() {
     wifiRow.actionable = true;
     subPanel.rows.push_back(wifiRow);
 
+    // The NETWORK field may only show a network that is actually targeted: the
+    // one the user picked, the one connected, or the one knulli is configured
+    // to connect to. A scan result is not "configured" - showing the first
+    // network a scan found made it look like the device was set to it.
+    std::string shownSsid = targetSsid;
+    if (shownSsid.empty() && wifi.connected()) shownSsid = wifi.connectedSsid();
+    if (shownSsid.empty()) shownSsid = wifi.configuredSsid();
+
     Row ssid;
     ssid.label = "NETWORK";
-    ssid.value = nets.empty() ? "NONE" : nets[netIndex].ssid;
-    if (!nets.empty()) ssid.signal = nets[netIndex].bars;
+    ssid.value = shownSsid.empty() ? "NONE" : shownSsid;
+    for (const auto& n : nets)
+        if (n.ssid == shownSsid) { ssid.signal = n.bars; break; }
     ssid.actionable = true;
     subPanel.rows.push_back(ssid);
 
     Row pwd;
     pwd.label = "PASSWORD";
-    std::string key = typedKey.empty() ? wifi.savedKey(nets.empty() ? "" : nets[netIndex].ssid) : typedKey;
+    std::string key = typedKey.empty() ? wifi.savedKey(shownSsid) : typedKey;
     if (key.empty()) pwd.value = "(none)";
     else pwd.value = std::string(std::min<size_t>(key.size(), 10), '*');
     pwd.actionable = true;
@@ -1251,9 +1260,15 @@ void Menu::handleNetworkInput(int key) {
     };
 
     auto openKeyboard = [&]() {
-        const WifiNetwork* n = selected();
-        targetSsid = n ? n->ssid : wifi.connectedSsid();
-        if (targetSsid.empty()) return;
+        // The keyboard edits the key of the targeted network - picked, connected
+        // or configured - never of whichever scan result happens to be first.
+        std::string want = targetSsid;
+        if (want.empty() && wifi.connected()) want = wifi.connectedSsid();
+        if (want.empty()) want = wifi.configuredSsid();
+        if (want.empty()) return;
+        targetSsid = want;
+        for (size_t i = 0; i < nets.size(); ++i)
+            if (nets[i].ssid == want) { netIndex = (int)i; break; }
         typedKey = wifi.savedKey(targetSsid);
         caps = false;
         kbRow = 0;
@@ -1289,6 +1304,13 @@ void Menu::handleNetworkInput(int key) {
                 typedKey += ch;
             }
             if (debug()) std::fprintf(stderr, "key %s -> \"%s\"\n", k.c_str(), typedKey.c_str());
+        }
+        if (key == 5) {   // X: shift - toggles the caps the grid displays
+            caps = !caps;
+            if (debug()) std::fprintf(stderr, "keyboard caps %s\n", caps ? "on" : "off");
+        } else if (key == 6) {   // Y: delete the last character (repeats when held)
+            if (!typedKey.empty()) typedKey.pop_back();
+            if (debug()) std::fprintf(stderr, "keyboard del -> \"%s\"\n", typedKey.c_str());
         }
         return;
     }
@@ -1334,8 +1356,9 @@ void Menu::handleNetworkInput(int key) {
     } else if (row == "PASSWORD") {
         openKeyboard();
     } else if (row == "STATUS") {
-        std::string ssid = selected() ? selected()->ssid
-                                      : (targetSsid.empty() ? wifi.connectedSsid() : targetSsid);
+        std::string ssid = targetSsid;
+        if (ssid.empty() && wifi.connected()) ssid = wifi.connectedSsid();
+        if (ssid.empty()) ssid = wifi.configuredSsid();
         if (!ssid.empty())
             wifi.connect(ssid, typedKey.empty() ? wifi.savedKey(ssid) : typedKey);
     }
@@ -1510,10 +1533,15 @@ void Menu::renderKeyboard(UI& ui, int x, int w, int h, const Panel& p) {
             else if (keys[c] == "CAPS" && caps) ui.rect(bx, y + 2, bw, cellH - 4, kSelBg);
             else ui.rect(bx, y + 2, bw, cellH - 4, kKeyBg);
 
-            int tw = ui.textW(keys[c], keyFont, Face::BODY);
+            // With shift on the keys display their uppercase face, so the grid
+            // shows what typing actually produces.
+            std::string label = keys[c];
+            if (caps && label.size() == 1 && label[0] >= 'a' && label[0] <= 'z')
+                label = std::string(1, (char)(label[0] - 'a' + 'A'));
+            int tw = ui.textW(label, keyFont, Face::BODY);
             int tx = bx + (bw - tw) / 2;
             if (tx < bx) tx = bx;
-            ui.text(tx, y + (cellH - keyH) / 2, keys[c], keyFont,
+            ui.text(tx, y + (cellH - keyH) / 2, label, keyFont,
                    sel ? kKeyTxt : (caps && keys[c] == "CAPS" ? accent : kText), Face::BODY);
         }
     }

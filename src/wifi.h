@@ -1,11 +1,12 @@
 #ifndef WIFI_H
 #define WIFI_H
 
-// knulli's wireless stack is connman: /usr/bin/knulli-wifi wraps it and
-// /sbin/iwlist scans the air. The launcher shells out to those tools so the
-// NETWORK menu behaves exactly like the rest of the system - the saved
-// network is the one connman will autoconnect to, and the signal bars are the
-// ones the driver reports.
+// knulli's wireless stack is connman: /usr/bin/knulli-wifi wraps connmanctl
+// and is the only way the handhelds' wireless drivers scan (iwlist answers
+// "Interface doesn't support scanning" on them). The launcher shells out to
+// those tools so the NETWORK menu behaves exactly like the rest of the system -
+// the saved network is the one connman will autoconnect to, and the scan shows
+// the networks connman itself sees.
 //
 // Every command runs in a forked child. The launcher never blocks: it keeps
 // drawing while the child works and picks the result up on the next frame.
@@ -31,7 +32,7 @@
 struct WifiNetwork {
     std::string ssid;
     int bars = 0;          // 0..4 signal bars
-    int dbm = 0;           // signal level in dBm
+    int strength = 0;      // connman signal strength 0..100
     bool secured = true;   // needs a passphrase
     bool saved = false;    // knulli already has a key for it
 };
@@ -88,7 +89,11 @@ public:
     void scan() {
         if (job.pid > 0) return;
         actionText = "SCANNING";
-        start({"iwlist", iface(), "scan"}, "scan");
+        // The scan job is one forked sh: knulli-wifi scanlist triggers the
+        // connman scan the official front-ends trigger, then connmanctl
+        // services <id> reports the strength and security of each network -
+        // the two things scanlist's plain SSID list does not carry.
+        start({"/bin/sh", "-c", scanScript()}, "scan");
     }
 
     void setEnabled(bool on) {
@@ -111,6 +116,10 @@ public:
     bool enabled() const { return enabled_; }
     bool connected() const { return connected_; }
     const std::string& connectedSsid() const { return connectedSsid_; }
+    // The SSID knulli is configured to connect to (wifi.ssid in its settings
+    // file), empty when nothing is set up. This is what the NETWORK field of
+    // the card may show - a scan result alone is not "configured".
+    const std::string& configuredSsid() const { return configuredSsid_; }
     const std::string& ip() const { return ip_; }
     void refreshIp() { ip_ = currentIp(); }
 
@@ -130,6 +139,7 @@ public:
     // Refresh enabled/connected without running anything heavy.
     void poll() {
         enabled_ = readEnabled();
+        loadSaved();   // cheap file reads; the NETWORK field needs them at once
         if (job.pid > 0) return;
         start({"iw", "dev", iface(), "link"}, "link");
     }
@@ -149,6 +159,7 @@ private:
     bool enabled_ = true;
     bool connected_ = false;
     std::string connectedSsid_;
+    std::string configuredSsid_;
     std::string ip_;
 
     static bool debug() { return getenv("LAUNCHER_DEBUG") != nullptr; }
@@ -224,12 +235,39 @@ private:
         return access("/sys/class/net/wlan0", F_OK) == 0;
     }
 
-    static int barsFromDbm(int dbm) {
-        if (dbm >= -50) return 4;
-        if (dbm >= -65) return 3;
-        if (dbm >= -75) return 2;
-        if (dbm >= -85) return 1;
+    // connman reports a 0..100 strength per service; map it to the four bars
+    // the UI draws.
+    static int barsFromStrength(int strength) {
+        if (strength >= 70) return 4;
+        if (strength >= 45) return 3;
+        if (strength >= 20) return 2;
+        if (strength >= 1) return 1;
         return 0;
+    }
+
+    // The scan job, run as sh -c. knulli-wifi scanlist (= connmanctl scan wifi
+    // + the service list) triggers the scan; the loop then asks connmanctl for
+    // each wifi service's Strength and Security and prints one
+    // "SSID|strength|secured" line per network. Hidden services carry no name
+    // in the service list and are skipped, like they are everywhere else in
+    // knulli. Verified on a TrimUI Brick: iwlist cannot scan its driver at all,
+    // this returns the same networks knulli-wifi scanlist does, plus signal.
+    static const char* scanScript() {
+        return R"WIFISCRIPT(
+PATH=/usr/sbin:/usr/bin:/sbin:/bin:$PATH
+timeout 20 /usr/bin/knulli-wifi scanlist >/dev/null 2>&1
+connmanctl services 2>/dev/null | while IFS= read -r line; do
+    id="${line##* }"
+    case "$id" in wifi_*) ;; *) continue ;; esac
+    name="${line%$id}"
+    name="$(printf '%s' "$name" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+    [ -n "$name" ] || continue
+    connmanctl services "$id" 2>/dev/null | awk -v n="$name" '
+        $1 == "Strength" { s = $3 }
+        $1 == "Security" { sec = ($0 ~ /psk|wep|8021/) ? 1 : 0 }
+        END { printf "%s|%s|%s\n", n, s, sec }'
+done
+)WIFISCRIPT";
     }
 
     void start(const std::vector<std::string>& argv, const std::string& kind) {
@@ -253,48 +291,30 @@ private:
         job.kind = kind;
     }
 
-    // iwlist scan blocks:
-    //   Cell 01 - Address: 38:94:ED:19:BA:B0
-    //             ESSID:"P35Q9"
-    //             Encryption key:on
-    //             Quality=66/100  Signal level=-34 dBm
+    // The scan job prints one network per line:
+    //   G35R9|86|1      SSID | connman strength 0..100 | secured (1) / open (0)
     void parseScan(const std::string& text) {
         std::vector<WifiNetwork> found;
-        std::string ssid;
-        int dbm = 0;
-        bool secured = true;
-        bool inCell = false;
-
         for (const std::string& raw : splitLines(text)) {
             std::string l = trim(raw);
-            if (l.compare(0, 6, "Cell 0") == 0 || l.compare(0, 6, "Cell 1") == 0) {
-                if (inCell && !ssid.empty()) found.push_back({ssid, barsFromDbm(dbm), dbm, secured, false});
-                ssid.clear();
-                dbm = -100;
-                secured = true;
-                inCell = true;
+            if (l.empty()) continue;
+            size_t p1 = l.find('|');
+            if (p1 == std::string::npos) continue;
+            size_t p2 = l.find('|', p1 + 1);
+            std::string ssid = trim(l.substr(0, p1));
+            if (ssid.empty()) continue;
+            int strength = 0;
+            bool secured = true;
+            if (p2 != std::string::npos) {
+                strength = std::atoi(l.substr(p1 + 1, p2 - p1 - 1).c_str());
+                secured = l.substr(p2 + 1).find('1') != std::string::npos;
             }
-            size_t q = l.find("ESSID:");
-            if (q != std::string::npos) {
-                std::string s = l.substr(q + 6);
-                if (!s.empty() && s.front() == '"') s = s.substr(1);
-                if (!s.empty() && s.back() == '"') s.pop_back();
-                ssid = s;
-            }
-            q = l.find("Encryption key:");
-            if (q != std::string::npos) secured = l.substr(q + 15).find("on") != std::string::npos;
-            q = l.find("Signal level=");
-            if (q != std::string::npos) {
-                std::string s = l.substr(q + 13);
-                int v = std::atoi(s.c_str());
-                if (v) dbm = v;
-            }
+            found.push_back({ssid, barsFromStrength(strength), strength, secured, false});
         }
-        if (inCell && !ssid.empty()) found.push_back({ssid, barsFromDbm(dbm), dbm, secured, false});
 
         // A network shows up once per radio/antenna; keep the strongest cell.
         std::sort(found.begin(), found.end(), [](const WifiNetwork& a, const WifiNetwork& b) {
-            return a.dbm > b.dbm;
+            return a.strength > b.strength;
         });
         std::vector<WifiNetwork> unique;
         for (const auto& n : found) {
@@ -333,6 +353,7 @@ private:
     // source for "does knulli already know the key for this SSID?".
     void loadSaved() {
         saved.clear();
+        configuredSsid_.clear();
         loadSettings();
         loadConnman();
     }
@@ -391,8 +412,12 @@ private:
             }
         }
 
-        for (const auto& e : entries)
+        for (const auto& e : entries) {
             if (!e.second.ssid.empty()) addSaved(e.second.ssid, e.second.key);
+            // The un-prefixed wifi.ssid is the network knulli connects to by
+            // default - the one the NETWORK field may show as configured.
+            if (e.first.empty() && !e.second.ssid.empty()) configuredSsid_ = e.second.ssid;
+        }
     }
 
     // connman can also hold saved services, which is useful if the settings file

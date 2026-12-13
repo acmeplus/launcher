@@ -7702,6 +7702,8 @@ int main(int argc, char** argv) {
             else if (inj.key == "view") in.viewMenu = true;
             else if (inj.key == "select") in.select = true;
             else if (inj.key == "back") in.back = true;
+            else if (inj.key == "x") in.gridToggle = true;
+            else if (inj.key == "y") in.end_ = true;
             // A "sel" hold in the same script makes Select the level modifier, so
             // the scripted d-pad presses behave like a real pad: they adjust the
             // level instead of moving the selection.
@@ -7773,6 +7775,10 @@ int main(int argc, char** argv) {
                 appState.menu.handleInput(3);
             } else if (in.dx > 0.5f) {
                 appState.menu.handleInput(4);
+            } else if (in.gridToggle) {
+                appState.menu.handleInput(5);   // X: keyboard SHIFT
+            } else if (in.end_) {
+                appState.menu.handleInput(6);   // Y: keyboard delete
             }
             if (appState.menu.quitRequested()) running = false;
             in = InputFrame();  // the menu consumed this frame's input
