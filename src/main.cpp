@@ -52,6 +52,23 @@ struct SystemStatus {
     std::string clock = "--:--";
 };
 
+// Cover flow motion tuning: the optional [coverflow] section of theme.ini.
+// Every key is optional and falls back to the built-in default here; a value
+// the parser cannot read is rejected (logged under LAUNCHER_DEBUG) and the
+// default is used, a number outside the safe range is clamped (logged). The
+// shipped theme.ini documents every key with its default commented out.
+struct CoverFlowConfig {
+    float rotation = 60.0f;       // degrees a side cover is turned (0..85)
+    float turnSpan = 0.5f;        // fraction of a slot to finish turning/receding/dimming (0.1..1)
+    float centerGap = 0.62f;      // first-neighbour offset, fraction of the cover width (0.2..2)
+    float recede = 220.0f;        // depth side covers settle back to (0..2000)
+    int perspective = 1000;       // CSS-style perspective distance (300..20000)
+    int sideBrightness = 128;     // side covers' brightness at rest (0..255)
+    float speed = 7.0f;           // slide spring natural frequency, higher = faster (1..30)
+    float reflection = 0.25f;     // reflection height, fraction of the cover height (0..1, 0 = off)
+    bool carouselUpRight = true;  // carousel deck orientation (false = up-left)
+};
+
 struct AppConfig {
     int logicalW = 640;
     int logicalH = 480;
@@ -72,6 +89,7 @@ struct AppConfig {
     SystemMap systems;    // parsed system configs
     ThemeLayout themeLayout; // global theme layout (list, cover, info areas)
     std::unordered_map<std::string, SystemThemeConfig> systemThemeLayouts; // per-system theme layouts
+    CoverFlowConfig cflow;   // theme.ini [coverflow]: cover flow motion tuning
     ControllerMap controller;   // raw-joystick button layout (config.ini [controller])
     // Header status indicators (config.ini [status]); -1 means "auto-detect".
     bool statusVisible = true;
@@ -514,11 +532,84 @@ static void parseSettings(const std::string& baseDir, AppConfig& cfg) {
     }
 }
 
+// Parse the optional [coverflow] section of theme.ini (cover flow motion
+// tuning). Never fails: a missing file or section leaves every default. A
+// value that is not a number is rejected (logged under LAUNCHER_DEBUG) and
+// the default is used; a number outside the safe range is clamped (logged).
+static CoverFlowConfig parseCoverflow(const std::string& themePath) {
+    CoverFlowConfig c;
+    const bool dbg = getenv("LAUNCHER_DEBUG") != nullptr;
+    auto ini = parseIni(themePath);
+    // A missing section leaves every key at its default; copy the section out
+    // so the reads below and the effective-value log run unconditionally.
+    std::unordered_map<std::string, std::string> kv;
+    auto sec = ini.find("coverflow");
+    if (sec != ini.end()) kv = sec->second;
+
+    auto trim = [](std::string s) {
+        size_t b = s.find_first_not_of(" \t"), e = s.find_last_not_of(" \t");
+        return b == std::string::npos ? std::string() : s.substr(b, e - b + 1);
+    };
+    // Strict float read: the whole value must be a finite number; trailing
+    // junk ("60deg") is rejected, not truncated.
+    auto readF = [&](const char* key, float def, float lo, float hi, float& out) {
+        auto it = kv.find(key);
+        if (it == kv.end()) { out = def; return; }
+        std::string t = trim(it->second);
+        char* end = nullptr;
+        float v = (float)std::strtod(t.c_str(), &end);
+        if (t.empty() || end == t.c_str() || *end != '\0' || !std::isfinite(v)) {
+            if (dbg) std::fprintf(stderr, "coverflow cfg: %s=\"%s\" rejected, using default %g\n",
+                                  key, t.c_str(), (double)def);
+            out = def;
+            return;
+        }
+        if (v < lo || v > hi) {
+            if (dbg) std::fprintf(stderr, "coverflow cfg: %s=%g out of range [%g, %g], clamped\n",
+                                  key, (double)v, (double)lo, (double)hi);
+            v = std::clamp(v, lo, hi);
+        }
+        out = v;
+    };
+    auto readI = [&](const char* key, int def, int lo, int hi, int& out) {
+        float v = (float)def;
+        readF(key, (float)def, (float)lo, (float)hi, v);
+        out = (int)std::lround(v);
+    };
+
+    readF("rotation", c.rotation, 0.0f, 85.0f, c.rotation);
+    readF("turnSpan", c.turnSpan, 0.1f, 1.0f, c.turnSpan);
+    readF("centerGap", c.centerGap, 0.2f, 2.0f, c.centerGap);
+    readF("recede", c.recede, 0.0f, 2000.0f, c.recede);
+    readI("perspective", c.perspective, 300, 20000, c.perspective);
+    readI("sideBrightness", c.sideBrightness, 0, 255, c.sideBrightness);
+    readF("speed", c.speed, 1.0f, 30.0f, c.speed);
+    readF("reflection", c.reflection, 0.0f, 1.0f, c.reflection);
+    auto it = kv.find("carouselDirection");
+    if (it != kv.end()) {
+        std::string s = trim(it->second);
+        for (auto& ch : s) ch = (char)std::tolower((unsigned char)ch);
+        if (s == "up-right")      c.carouselUpRight = true;
+        else if (s == "up-left")  c.carouselUpRight = false;
+        else if (dbg) std::fprintf(stderr, "coverflow cfg: carouselDirection=\"%s\" rejected, "
+                                 "using default up-right\n", s.c_str());
+    }
+    if (dbg) {
+        std::fprintf(stderr, "coverflow cfg: rotation=%.0f turnSpan=%.2f centerGap=%.2f recede=%.0f "
+                     "persp=%d sideBright=%d speed=%.1f refl=%.2f dir=%s\n",
+                     c.rotation, c.turnSpan, c.centerGap, c.recede, c.perspective,
+                     c.sideBrightness, c.speed, c.reflection,
+                     c.carouselUpRight ? "up-right" : "up-left");
+    }
+    return c;
+}
+
 static void parseTheme(const std::string& baseDir, AppConfig& cfg) {
     std::string themePath = joinPath(baseDir, cfg.themeFile);
     if (fileExists(themePath)) {
         cfg.themeLayout = parseThemeLayout(themePath);
         cfg.systemThemeLayouts = parseSystemThemeLayouts(themePath, cfg.systems, cfg.themeLayout);
+        cfg.cflow = parseCoverflow(themePath);
     }
 }
 
@@ -1616,6 +1707,14 @@ struct CoverLoader {
     mutable std::unordered_map<uint32_t, SDL_Texture*> reflTexCache;
     mutable std::unordered_map<uint32_t, int> reflTexW;
     mutable std::unordered_map<uint32_t, int> reflTexH;
+    // Baked stand-in covers for titles with no artwork. The cover flow fan
+    // draws these through the same perspective strips as real art, so systems
+    // without scraped images still show a proper fanned cover row instead of
+    // flat featureless boxes. Kept separate from texCache so the other views
+    // keep their existing no-art presentation.
+    mutable std::unordered_map<uint32_t, SDL_Texture*> phTexCache;
+    mutable std::unordered_map<uint32_t, int> phTexW;
+    mutable std::unordered_map<uint32_t, int> phTexH;
 
     void setRenderer(SDL_Renderer* r) { ren = r; }
 
@@ -1643,6 +1742,110 @@ struct CoverLoader {
         w = iw != reflTexW.end() ? iw->second : 0;
         h = ih != reflTexH.end() ? ih->second : 0;
         return it->second;
+    }
+
+    // A baked placeholder cover for a title without artwork: card-shaped
+    // surface, face colour, two-pixel frame, the title word-wrapped and
+    // centred, and a short accent bar underneath. The result is cached and
+    // gets the same mirrored reflection as real art, so the cover flow fan
+    // treats it exactly like a cover. The font is opened at a fixed pixel
+    // size relative to the texture (not the screen scale), so a card looks
+    // the same on every output resolution.
+    SDL_Texture* placeholderCover(uint32_t h, const std::string& title,
+                                  const std::string& fontPath, Col face,
+                                  Col border, Col accent, Col text) const {
+        auto it = phTexCache.find(h);
+        if (it != phTexCache.end()) return it->second;
+
+        // Matches the cover flow card box aspect (maxW = 1.35 * maxH).
+        const int W = 270, H = 200;
+        SDL_Surface* surf = SDL_CreateRGBSurfaceWithFormat(
+            0, W, H, 32, SDL_PIXELFORMAT_ARGB8888);
+        if (!surf) return nullptr;
+        SDL_FillRect(surf, nullptr,
+                     SDL_MapRGBA(surf->format, face.r, face.g, face.b, 255));
+        Uint32 borderPx =
+            SDL_MapRGBA(surf->format, border.r, border.g, border.b, 255);
+        for (int i = 0; i < 2; ++i) {
+            int x = 2 + i, y = 2 + i, w = W - 2 * (2 + i), ht = H - 2 * (2 + i);
+            SDL_Rect r{x, y, w, 1};
+            SDL_FillRect(surf, &r, borderPx);
+            r.y = y + ht - 1;
+            SDL_FillRect(surf, &r, borderPx);
+            r.x = x; r.y = y; r.w = 1; r.h = ht;
+            SDL_FillRect(surf, &r, borderPx);
+            r.x = x + w - 1; r.y = y;
+            SDL_FillRect(surf, &r, borderPx);
+        }
+
+        // Title block: word-wrapped, centred, at most four lines.
+        std::vector<std::string> lines;
+        int blockH = 0;
+        if (!fontPath.empty()) {
+            if (TTF_Font* f = TTF_OpenFont(fontPath.c_str(), 18)) {
+                SDL_Color tc{text.r, text.g, text.b, 255};
+                const int maxTextW = W - 32, lineH = 22;
+                std::string line;
+                size_t pos = 0;
+                while (pos <= title.size()) {
+                    size_t sp = title.find(' ', pos);
+                    std::string word = title.substr(
+                        pos, sp == std::string::npos ? std::string::npos
+                                                     : sp - pos);
+                    std::string cand = line.empty() ? word
+                                                    : line + " " + word;
+                    int tw = 0, th = 0;
+                    if (!line.empty() && TTF_SizeUTF8(f, cand.c_str(), &tw, &th) == 0 &&
+                        tw > maxTextW) {
+                        lines.push_back(line);
+                        line = word;
+                    } else {
+                        line = cand;
+                    }
+                    if (sp == std::string::npos) break;
+                    pos = sp + 1;
+                }
+                if (!line.empty()) lines.push_back(line);
+                if (lines.size() > 4) {
+                    lines.resize(4);
+                    lines[3] += "...";
+                }
+                blockH = (int)lines.size() * lineH;
+                int y = (H - blockH) / 2 - 4;
+                for (const auto& ln : lines) {
+                    if (SDL_Surface* ts = TTF_RenderText_Blended(f, ln.c_str(), tc)) {
+                        SDL_Rect dst{(W - ts->w) / 2, y, ts->w, ts->h};
+                        SDL_BlitSurface(ts, nullptr, surf, &dst);
+                        SDL_FreeSurface(ts);
+                    }
+                    y += lineH;
+                }
+                TTF_CloseFont(f);
+            }
+        }
+        // Accent bar: under the title block, or just below the middle when
+        // there is no text to anchor it to.
+        int barY = blockH > 0 ? (H - blockH) / 2 - 4 + blockH + 2 : H / 2 + 2;
+        int barW = W / 3;
+        SDL_Rect bar{(W - barW) / 2, barY, barW, 3};
+        SDL_FillRect(surf, &bar,
+                     SDL_MapRGBA(surf->format, accent.r, accent.g, accent.b, 255));
+
+        SDL_Texture* tex = SDL_CreateTextureFromSurface(ren, surf);
+        if (tex) SDL_SetTextureScaleMode(tex, SDL_ScaleModeLinear);
+        if (tex) {
+            int rfW = 0, rfH = 0;
+            if (SDL_Texture* reflTex = buildCoverReflection(ren, surf, rfW, rfH)) {
+                reflTexCache[h] = reflTex;
+                reflTexW[h] = rfW;
+                reflTexH[h] = rfH;
+            }
+            phTexCache[h] = tex;
+            phTexW[h] = W;
+            phTexH[h] = H;
+        }
+        SDL_FreeSurface(surf);
+        return tex;
     }
 
     // One kind of art a system offers: its name (shown in the View panel) and the
@@ -1849,6 +2052,12 @@ struct CoverLoader {
         reflTexCache.clear();
         reflTexW.clear();
         reflTexH.clear();
+        for (auto& kv : phTexCache) {
+            if (kv.second) SDL_DestroyTexture(kv.second);
+        }
+        phTexCache.clear();
+        phTexW.clear();
+        phTexH.clear();
     }
 };
 
@@ -1911,6 +2120,7 @@ struct Selection {
     int view = -1;      // 0 = strip, 1 = grid, 2 = list, 3 = cover flow (-1 = never opened)
     int fav = 0;        // 0 = show every title, 1 = only the marked favourites
     int sides = 0;      // cover flow: covers fanned out on each side (0 = the default)
+    int flowStyle = 0;  // cover flow: 0 = classic fan, 1 = diagonal carousel
     int wrap = -1;      // -1 = the theme's wrap setting, 0 = off, 1 = on
 };
 struct AppState {
@@ -1947,6 +2157,7 @@ struct AppState {
     // Smooth animation state for horizontal scrolling
     float scrollAnimX = 0.0f; // on-screen scroll position, eases toward scrollX (visual only)
     bool scrollAnimating = false;
+    float cfVel = 0.0f;       // cover flow scroll velocity (critically damped spring glide)
     // Tile zoom animation state: eased per-tile zoom factors (see easeTileZoom).
     std::unordered_map<int, float> tileZoom;
     // Subtitle transition for the horizontal view. The selected description is
@@ -2476,31 +2687,43 @@ static bool horizontalCyclic(const HorizontalLayout& hl, int totalItems) {
     return hl.wrap && totalItems > hl.tiles;
 }
 
-// Cover flow layout. Same strip area as the horizontal view, but it is divided
-// between the selected cover, the reflection under it and the caption below that,
-// so the numbers come from the area rather than from a tile count. `sides` is how
-// many covers are fanned out on either side of the selected one.
+// Cover flow layout. Same strip area as the horizontal view, so the numbers come
+// from the area rather than from a tile count. `sides` is how many covers are
+// fanned out on either side of the selected one.
 //
-// The fan is a perspective one: every cover stands on the same floor line, the
-// selected one faces the viewer, and the neighbours are yawed away around their
-// vertical axis. A yawed card projects as a trapezoid - the edge nearer the viewer
-// is taller than the edge further away - which is what persp() and arc() model.
+// The fan is a perspective one, like the reference coverflow: the selected card
+// faces the viewer, and the neighbours are turned away around their vertical axis
+// and pushed back in depth. Each card uses the same textured box, so there is no
+// 2D scaling - the perspective alone makes the side cards read as smaller and
+// further back. The fan runs on the strip's scroll state (scrollX is the first
+// slot, scrollAnimX the eased position) and the selection is always the middle
+// slot.
+// The cover flow motion eases its turn/depth/dim with a smoothstep ramp so a
+// cover glides through its whole approach instead of snapping into place: 0 at
+// `a`, 1 at `b`, S-curved (soft start, soft finish) between.
+static float flowRamp(float x, float a, float b) {
+    float t = std::clamp((x - a) / (b - a), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
 struct CoverFlowGeom {
     LayoutRect area;
     int sides = 2;         // covers on each side of the centre
     bool wrap = true;
     int maxW = 0;          // box the covers are scaled into (aspect applied after)
-    int maxH = 0;
-    int yaw = 60;          // degrees a cover one slot out from the centre is turned
-    int gap = 0;           // centre-to-centre distance to the neighbouring cover
-    int stack = 0;         // extra distance for each cover beyond the neighbour
-    float persp = 520.0f;  // viewer distance: smaller means stronger perspective
-    float arc = 300.0f;    // radius of the arc the covers stand on
-    int titleBand = 0;     // caption + position line reserved under the reflection
+    int maxH = 0;          // box height the covers stand in
     int hintReserve = 0;   // vertical space left for the hint bar at the bottom
     int bandTop = 0;       // y the fan starts at - just under the header
     int captionY = 0;      // y of the title line under the fan
-    int fanDepth = 0;      // how far below the floor line the fan is allowed to draw
+    int reflH = 0;         // height of the mirrored reflection under the fan
+    float centerGap = 0.0f;   // horizontal offset of the first neighbour
+    float stackSpacing = 0.0f; // extra horizontal offset of every card beyond it
+    float rotation = 0.0f;     // degrees a side card is turned around its vertical axis
+    int persp = 1000;          // CSS-style perspective distance
+    float recede = 220.0f;     // depth a cover settles back to once it is off-centre
+    float turnSpan = 0.5f;     // fraction of a slot over which the turn/recede/dim finish
+    int sideBright = 128;      // brightness of the side covers at rest (0..255)
+    float speed = 7.0f;        // spring natural frequency of the slide (critically damped)
 };
 
 static CoverFlowGeom coverFlowGeom(const AppConfig& cfg, const SystemConfig* sys,
@@ -2518,90 +2741,94 @@ static CoverFlowGeom coverFlowGeom(const AppConfig& cfg, const SystemConfig* sys
     if (v.sides > 0) g.sides = std::clamp(v.sides, 1, 4);
     if (v.wrap >= 0) g.wrap = v.wrap != 0;
 
-    // The strip's bottom margin is where the description would sit; the reflection
-    // and the caption take that band instead, so the fan only has to clear the hint
-    // bar at the very bottom of the screen. (Text height is approximated from the
-    // font size here so the layout helpers do not need the UI object.)
+    // The strip's bottom margin is where the description would sit; the caption
+    // takes that band instead, so the fan only has to clear the hint bar at the
+    // very bottom of the screen. (Text height is approximated from the font size
+    // here so the layout helpers do not need the UI object.)
     int hintFont = clampi(fontPx(cfg, 0.024, cfg.chromeScale), 10, 20);
     g.hintReserve = hintFont + clampi((int)(cfg.logicalH * 0.03f), 6, 20);
 
     // The header is one shallow row - the system name on the left, the position line
-    // and the view name on the right - and the fan starts a few pixels under it,
-    // which is where the covers get their height from. ui.text draws a line box a
-    // little taller than the font size, hence the 1.25 factor.
+    // and the view name on the right - and the fan starts a few pixels under it.
+    // ui.text draws a line box a little taller than the font size, hence 1.25.
     int headerFont = headerFontPx(cfg);
     int headerBottom = (int)(cfg.logicalH * 0.02f)
                        + (int)std::lround(headerFont * 1.25f) + 3;   // a few px of margin
     g.bandTop = std::min((int)g.area.y, headerBottom);
-    int areaH = std::max(60, (int)(cfg.logicalH - g.hintReserve) - g.bandTop);
 
+    // The caption line at the bottom of the screen, below the reflection. The fan
+    // gets everything between the header and the caption (plus a little breathing
+    // room); the covers are capped so the center card never fills the whole panel.
     int titleFont = clampi(fontPx(cfg, 0.052, cfg.titleScale), 12, 26);
-    g.titleBand = titleFont + 6;      // the title line, now the only caption
-    const int captionLimit = (int)cfg.logicalH - g.hintReserve;
-    const int captionGap = 4;         // breathing room between reflections and title
-
-    // The fan's width comes from how far apart the covers stand, not from how big
-    // they are: the neighbour is tucked behind the selected cover and every cover
-    // beyond it shows a ring of its outer edge. Each side cover is hinged at the
-    // edge behind the centre cover and swings outwards, so its near (outer) edge is
-    // closer to the viewer than its inner one and grows a little under perspective.
-    // The pitch is solved so the outermost cover's near edge lands at the edge of
-    // the strip - on a panel this narrow the rings just get thinner as SIDES grows,
-    // instead of the covers shrinking.
-    const double rad = (double)g.yaw * M_PI / 180.0;
-    const double half = (double)g.area.w / 2.0;
-    const double ring = 16.0;
-    auto pitch = [&](int maxH) {
-        int maxW = std::max(40, (int)std::lround(maxH * 1.35));
-        double hw = 0.5 * (double)maxW;
-        auto extent = [&](double xc) {
-            double zc = (xc * xc) / (2.0 * (double)g.arc);
-            double sOut = (double)g.persp / ((double)g.persp + zc - hw * std::sin(rad));
-            return (xc + hw * std::cos(rad)) * sOut;
-        };
-        // Bisection: the cover centre whose near edge just touches the strip edge.
-        double lo = 0.0, hi = half;
-        for (int i = 0; i < 40; ++i) {
-            double mid = (lo + hi) / 2.0;
-            if (extent(mid) > half) hi = mid; else lo = mid;
-        }
-        double outerXc = (lo + hi) / 2.0;
-        double gap = outerXc - (double)(g.sides - 1) * ring;
-        gap = std::min(gap, 0.80 * (double)maxW);   // never pull the covers apart
-        gap = std::max(gap, 0.35 * (double)maxW);   // ...or stack them invisibly
-        double stack = (g.sides > 1) ? (outerXc - gap) / (double)(g.sides - 1) : ring;
-        g.maxW = maxW;
-        g.gap = (int)std::lround(gap);
-        g.stack = (int)std::lround(std::min(std::max(stack, 6.0), 0.4 * (double)maxW));
-        // How deep the fan reaches below its floor line: a swung cover's near edge
-        // dips, and its reflection runs that much further down.
-        double sNear = (double)g.persp / ((double)g.persp + gap * gap / (2.0 * (double)g.arc)
-                                          - hw * std::sin(rad));
-        return 0.5 * (double)maxH * (sNear - 1.0) + (double)maxH * sNear * kReflectionRatio;
-    };
-
-    // Covers stand on the floor line and are as tall as the band allows - as tall as
-    // fits once the reflections and the title line are counted.
-    int maxH = std::max(40, (int)std::lround((double)(areaH - g.titleBand) / (1.0 + kReflectionRatio)));
-    double reflDepth = 0.0;
-    for (int i = 0; i < 10; ++i) {
-        reflDepth = pitch(maxH);
-        if (g.bandTop + maxH + reflDepth + captionGap + titleFont <= captionLimit) break;
-        maxH -= 4;
+    int titleBand = titleFont + 6;
+    int available = (int)cfg.logicalH - g.hintReserve - g.bandTop;
+    g.maxH = std::min(std::max(40, available - titleBand - 8), 300);
+    // Shrink the covers until the reflection and the caption fit above the hint
+    // bar. The reflection height is the [coverflow] reflection fraction of the
+    // cover height (0 = no reflection).
+    const float reflFrac = cfg.cflow.reflection;
+    for (int i = 0; i < 12; ++i) {
+        int reflH = (int)std::lround(g.maxH * reflFrac);
+        if (g.bandTop + g.maxH + reflH + 6 + titleFont <= (int)cfg.logicalH - g.hintReserve) break;
+        g.maxH -= 8;
     }
-    g.maxH = maxH;
-    int floorY = g.bandTop + g.maxH;
-    g.captionY = std::min(floorY + (int)std::lround(reflDepth) + captionGap, captionLimit - titleFont);
-    g.captionY = std::max(g.captionY, floorY + 2);
-    g.fanDepth = std::min((int)std::lround(reflDepth) + 6, g.captionY - floorY - 2);
+    g.maxW = std::max(40, (int)std::lround(g.maxH * 1.35f));
+    g.reflH = (int)std::lround(g.maxH * reflFrac);
+    g.captionY = g.bandTop + g.maxH + g.reflH + 6;
+    if (g.captionY + titleFont > (int)cfg.logicalH - g.hintReserve)
+        g.captionY = (int)cfg.logicalH - g.hintReserve - titleFont;
+    if (g.captionY < g.bandTop + g.maxH + g.reflH + 2)
+        g.captionY = g.bandTop + g.maxH + g.reflH + 2;
+
+    // The reference three-piece fan: the neighbour is offset centerGap out, each
+    // cover beyond it stacks stackSpacing further, and it turns rotation degrees
+    // around its vertical axis with perspective pushed in depth. All four plus
+    // the turn span, the side brightness and the slide speed come from the
+    // [coverflow] section of theme.ini (defaults when unset).
+    g.centerGap = (float)g.maxW * cfg.cflow.centerGap;
+    g.rotation = cfg.cflow.rotation;
+    g.persp = cfg.cflow.perspective;
+    g.recede = cfg.cflow.recede;
+    g.turnSpan = cfg.cflow.turnSpan;
+    g.sideBright = cfg.cflow.sideBrightness;
+    g.speed = cfg.cflow.speed;
+
+    // Fit the stack to the area. centerGap stays fixed; stackSpacing is solved so
+    // the outer edge of the `sides`-th side cover lands at the area's edge minus a
+    // small margin, using the same projection the draw uses. At rest a side cover
+    // is fully turned (yaw = rotation) and fully receded (depth = -recede), so the
+    // solve uses that rest pose. This makes SIDES actually control how many covers
+    // fit: more sides pack the stack tighter, fewer spread it, and the outermost
+    // visible cover always stops just inside the clip instead of running off-screen.
+    if (g.sides >= 2) {
+        const float halfW = (float)g.maxW / 2.0f;
+        const float cosY = std::cos(g.rotation * (float)M_PI / 180.0f);
+        const float sinY = std::sin(g.rotation * (float)M_PI / 180.0f);
+        // Rest pose of a side cover: outer edge is its lx = +halfW corner.
+        const float zpOuter = -halfW * sinY - g.recede;
+        const float scaleOuter = (float)g.persp / ((float)g.persp - zpOuter);
+        const float cx = (float)g.area.x + (float)g.area.w / 2.0f;
+        const float margin = 8.0f;
+        const float targetPx = (float)g.area.x + (float)g.area.w - margin;
+        // cx + (halfW*cosY + xOff)*scaleOuter == targetPx  ->  solve for xOff.
+        const float xOffOuter = (targetPx - cx) / scaleOuter - halfW * cosY;
+        // The sides-th cover sits at xOff = centerGap + (sides-1)*stackSpacing.
+        float spacing = (xOffOuter - g.centerGap) / (float)(g.sides - 1);
+        // Never push a cover outward past the solved fit (that would clip it); a
+        // very narrow area simply packs the stack tighter.
+        g.stackSpacing = std::max(spacing, 0.0f);
+    } else {
+        g.stackSpacing = g.centerGap;   // sides == 1: only the first neighbour shows
+    }
     return g;
 }
 
 // ================================================================== status
-// Header read-outs: Wi-Fi, battery and the clock. Everything comes from sysfs,
-// so nothing extra is needed on the device; config.ini's [status] section (or
-// --battery/--wifi on the command line) can force the values, which is how the
-// widgets are tested on boards that have no battery or wireless hardware.
+// Header read-outs: Wi-Fi, Bluetooth, battery and the clock. Wi-Fi and battery
+// come from sysfs, Bluetooth from the KNULLI system config, so nothing extra is
+// needed on the device; config.ini's [status] section (or --battery/--wifi/--bt
+// on the command line) can force the values, which is how the widgets are tested
+// on boards that have no battery or wireless hardware.
 
 static std::string readTokenFile(const std::string& path) {
     std::ifstream f(path);
@@ -3359,11 +3586,12 @@ static void rememberSelection(AppState& st) {
     int view = st.coverFlowView ? 3 : (st.gridView ? 1 : (st.horizontalView ? 0 : 2));
     int fav = viewSettings(st).fav;
     int sides = viewSettings(st).sides;
+    int flowStyle = viewSettings(st).flowStyle;
     int wrap = viewSettings(st).wrap;
     if (s.idx == st.idx && s.scrollX == st.scrollX && s.scrollY == st.scrollY &&
         s.hSelected == st.hSelected && s.gridCol == st.gridCol &&
         s.gridRow == st.gridRow && s.view == view && s.fav == fav &&
-        s.sides == sides && s.wrap == wrap)
+        s.sides == sides && s.flowStyle == flowStyle && s.wrap == wrap)
         return;
     s.idx = st.idx;
     s.scrollX = st.scrollX;
@@ -3374,11 +3602,12 @@ static void rememberSelection(AppState& st) {
     s.view = view;
     s.fav = fav;
     s.sides = sides;
+    s.flowStyle = flowStyle;
     s.wrap = wrap;
     st.resumeDirty = true;
     if (getenv("LAUNCHER_DEBUG"))
-        std::fprintf(stderr, "sel: %s idx=%d scrollX=%d hSelected=%d view=%d fav=%d sides=%d wrap=%d\n",
-                     st.curSystem.c_str(), st.idx, st.scrollX, st.hSelected, view, fav, sides, wrap);
+        std::fprintf(stderr, "sel: %s idx=%d scrollX=%d hSelected=%d view=%d fav=%d sides=%d style=%d wrap=%d\n",
+                     st.curSystem.c_str(), st.idx, st.scrollX, st.hSelected, view, fav, sides, flowStyle, wrap);
 }
 
 static std::string resumePath(const AppConfig& cfg) {
@@ -3408,6 +3637,7 @@ static void saveResume(const AppConfig& cfg, const AppState& st) {
         f << "view = " << kv.second.view << "\n";
         f << "fav = " << kv.second.fav << "\n";
         if (kv.second.sides > 0) f << "sides = " << kv.second.sides << "\n";
+        if (kv.second.flowStyle > 0) f << "flowStyle = " << kv.second.flowStyle << "\n";
         if (kv.second.wrap >= 0) f << "wrap = " << kv.second.wrap << "\n";
     }
     f.flush();
@@ -3437,6 +3667,7 @@ static void loadResume(const AppConfig& cfg, AppState& st) {
         s.view = intField(kv.second, "view", -1);
         s.fav = intField(kv.second, "fav", 0);
         s.sides = intField(kv.second, "sides", 0);
+        s.flowStyle = intField(kv.second, "flowStyle", 0);
         s.wrap = intField(kv.second, "wrap", -1);
     }
     auto r = ini.find("resume");
@@ -5127,245 +5358,515 @@ if (shadowOn) {
             SDL_RenderSetClipRect(ui.getRenderer(), nullptr);
         }
     }
-    // Cover flow view: one title at a time. The selected cover stands upright in
-    // the middle, its neighbours fan out to either side - each rolled a few more
-    // degrees and scaled a little smaller - and the centre cover mirrors into a
-    // faded reflection on the floor line it stands on. The fan runs on the strip's
-    // scroll state: scrollX is the first slot of the window, scrollAnimX the eased
-    // position, and the selection is always the middle slot.
+    // Cover flow view: one title at a time. The fan is a perspective one, like
+    // the reference coverflow: the selected cover faces the viewer, the neighbours
+    // are turned away around their vertical axis and pushed back in depth, and
+    // the caption stays centered underneath. No card scales - the perspective
+    // alone makes the side cards read as smaller and further back. The fan runs on
+    // the strip's scroll state: scrollX is the first slot of the window,
+    // scrollAnimX the eased position, and the selection is always the middle slot.
     if (st.mode == AppState::Mode::RomList && st.coverFlowView && st.roms.size() > 0) {
         CoverFlowGeom g = coverFlowGeom(cfg, st.curSysConfig, viewSettings(st));
         int total = (int)st.roms.size();
         int visible = 2 * g.sides + 1;
         bool cyclic = g.wrap && total > visible;
 
-        // Ease the fan toward the target scroll position, the same way the strip
-        // slides: the covers move continuously, the numbers do not.
+        // Ease the fan toward the target with a critically damped spring: the
+        // covers glide in and settle like a record pushed across a table -
+        // smooth start, smooth stop, no overshoot - instead of the snappy
+        // exponential decay that read as a card shuffle. Velocity carries over
+        // if the target changes mid-glide, so re-pressing reverses naturally.
         if (st.scrollAnimating) {
-            const float speed = 9.0f;
+            const float omega = g.speed;          // natural frequency; settles in ~4/omega s
+            float sdt = std::min((float)dt, 0.05f); // keep the explicit integrator stable on hitches
             float diff = (float)st.scrollX - st.scrollAnimX;
-            if (std::fabs(diff) < 0.02f) {
+            float accel = omega * omega * diff - 2.0f * omega * st.cfVel;
+            st.cfVel += accel * sdt;             // semi-implicit Euler: velocity first...
+            st.scrollAnimX += st.cfVel * sdt;    // ...then position with the new velocity
+            if (std::fabs(diff) < 0.002f && std::fabs(st.cfVel) < 0.02f) {
                 if (cyclic) st.scrollX = wrapIndex(st.scrollX, total);
                 st.scrollAnimX = (float)st.scrollX;
+                st.cfVel = 0.0f;
                 st.scrollAnimating = false;
-            } else {
-                st.scrollAnimX += diff * (1.0f - std::exp(-speed * (float)dt));
             }
+        } else {
+            st.cfVel = 0.0f;
         }
-
-        struct FlowCard {
-            int rom;
-            float d;            // signed distance from the centre, in slot units
-            float x[4], y[4];   // top-left, top-right, bottom-right, bottom-left
-            float ry[4];        // the same four corners mirrored into the floor
-            float u[4], v[4];
-            float left, right;  // horizontal extent, for the clip rect
-            float bright;
-        };
 
         float centerPos = st.scrollAnimX + (float)g.sides;   // continuous index at the centre
         int cx = (int)g.area.x + (int)g.area.w / 2;
-        int floorY = g.bandTop + g.maxH;                     // every cover stands on this line
-        const float yawMax = (float)g.yaw * (float)M_PI / 180.0f;
-        const float eyeH = (float)g.maxH * 0.5f;             // height of the viewer above the floor
-        const int quadIdx[6] = {0, 1, 2, 0, 2, 3};
+        int cy = g.bandTop + g.maxH / 2;    // vertical centre of the fan
+        int coverHalfW = (int)(g.maxW / 2.0f), coverHalfH = (int)(g.maxH / 2.0f);
 
-        auto persp = [&](float z) { return g.persp / (g.persp + z); };
+        // Carousel style: the deck lies on one FIXED diagonal slope with the
+        // selected cover at the top and the rest trailing down and back beneath
+        // it, like a fanned stack of records. The orientation never follows the
+        // navigation: up-right means the deck comes from the bottom left and
+        // travels to the top right (up-left is the mirror); pressing the other
+        // way simply sends the covers back along the same path.
+        bool carousel = viewSettings(st).flowStyle > 0;
+        const float cfSlope = cfg.cflow.carouselUpRight ? 1.0f : -1.0f;
+        float carHalfW = 0.0f, carHalfH = 0.0f, carStepX = 0.0f, carStepY = 0.0f,
+              carTopX = 0.0f, carTopY = 0.0f;
+        const float carRecede = 620.0f;   // depth a deck cover settles back to
+        if (carousel) {
+            carHalfW = (float)g.maxW * 0.42f;   // hero stands at 84% of the fan cover
+            carHalfH = (float)g.maxH * 0.42f;
+            float bandBottom = (float)(g.bandTop + g.maxH + g.reflH);
+            carTopY = (float)g.bandTop + carHalfH + 4.0f;   // hero clear of the header
+            // Solve the step so the deepest cover's bottom edge stays in the band.
+            float deepHalf = carHalfH * (float)g.persp / (float)(g.persp + carRecede);
+            carStepY = std::max(14.0f, (bandBottom - carTopY - deepHalf) / (float)g.sides);
+            carStepX = carStepY * 0.62f;   // about 58 degrees from horizontal
+            // The deck trails to one side of the hero by sides*carStepX; shift
+            // the top point half that way so the whole diagonal stays centred.
+            carTopX = (float)cx + cfSlope * (float)g.sides * carStepX * 0.5f;
+        }
 
-        // A cover at slot distance d is hinged at the edge tucked behind the
-        // selected one and swings outwards - the further out, the more turned, up
-        // to one slot - so its outer edge is nearer than its inner edge and the two
-        // project to different heights and widths. That trapezoid, the neighbour
-        // leaning in towards the middle instead of away from it, is the cover-flow
-        // look: the covers never rotate in plane.
-        auto cardQuad = [&](int romIdx, float d) {
-            float ad = std::fabs(d);
-            float yaw = yawMax * std::min(ad / 0.5f, 1.0f);   // turn, as a magnitude
-            float cyaw = std::cos(yaw), syaw = std::sin(yaw);
-
-            // The neighbour sits gap away from the centre; every cover beyond it adds
-            // stack more, so the fan crowds rather than spreads.
-            float xc = ad < 1.0f ? d * (float)g.gap
-                                 : (d > 0.0f ? 1.0f : -1.0f) *
-                                   (float)(g.gap + (int)std::lround((ad - 1.0f) * (double)g.stack));
-            float zc = (xc * xc) / (2.0f * g.arc);
-
-            float w = (float)g.maxW, h = (float)g.maxH;
-            SDL_Texture* tex = st.curSysConfig ? st.covers.loadCover(*st.curSysConfig, st.roms[romIdx])
-                                               : nullptr;
-            if (tex) {
-                uint32_t hsh = fnv1a(st.curSysConfig->name) * 131u + fnv1a(st.roms[romIdx]);
-                int tw = st.covers.texW.count(hsh) ? st.covers.texW[hsh] : 1;
-                int th = st.covers.texH.count(hsh) ? st.covers.texH[hsh] : 1;
-                // Fill the band's height; only art wider than the box is scaled
-                // down by width instead.
-                float s = (float)g.maxH / (float)th;
-                if ((double)tw * s > (double)g.maxW) s = (float)g.maxW / (float)tw;
-                w = (float)tw * s;
-                h = (float)th * s;
-            }
-
-            float hw = w / 2.0f;
-            float sgn = d >= 0.0f ? 1.0f : -1.0f;            // which way the card faces out
-            float zIn  = zc + hw * syaw;                     // inner edge: behind the centre cover
-            float zOut = zc - hw * syaw;                     // outer edge: swung towards the viewer
-            float sIn = persp(zIn), sOut = persp(zOut);
-            float xIn  = (float)cx + (xc - sgn * hw * cyaw) * sIn;
-            float xOut = (float)cx + (xc + sgn * hw * cyaw) * sOut;
-            float hIn = h * sIn, hOut = h * sOut;
-            // The fan stands on one floor plane, so the edge that is further back
-            // sits higher on the screen and the nearer edge dips below the floor
-            // line. No side cover may rise above the top of the band, though: a
-            // cover whose near edge would poke over it is slid down instead, which
-            // is what makes the fan read as covers standing on a floor the selected
-            // one sits on (the selected cover, d = 0, needs no sliding).
-            float botIn  = (float)floorY + eyeH * (sIn - 1.0f);
-            float botOut = (float)floorY + eyeH * (sOut - 1.0f);
-            float slide = (float)g.bandTop - (botOut - hOut);
-            if (slide > 0.0f) { botIn += slide; botOut += slide; }
-
-            // Corners are always listed left to right so the two triangles wind the
-            // same way on both sides of the fan. The artwork's own left edge is the
-            // edge at the smaller screen x whichever side of the fan the card is on,
-            // because the yaw only foreshortens it, never mirrors it.
-            bool leftIsInner = d >= 0.0f;
-            float xL = leftIsInner ? xIn : xOut, xR = leftIsInner ? xOut : xIn;
-            float hL = leftIsInner ? hIn : hOut, hR = leftIsInner ? hOut : hIn;
-            float bL = leftIsInner ? botIn : botOut, bR = leftIsInner ? botOut : botIn;
-            const float uL = 0.0f, uR = 1.0f;
-
-            FlowCard c{romIdx, d, {xL, xR, xR, xL},
-                       {bL - hL, bR - hR, bR, bL},
-                       {bL + hL * kReflectionRatio, bR + hR * kReflectionRatio, bR, bL},
-                       {uL, uR, uR, uL}, {0.0f, 0.0f, 1.0f, 1.0f},
-                       std::min(xL, xR), std::max(xL, xR),
-                       ad < 0.5f ? 1.0f : std::max(0.30f, 0.62f - 0.08f * (ad - 0.5f))};
-            return c;
+        // Project a local card corner through the CSS rotateY + translateX/Z +
+        // perspective chain, exactly like the reference coverflow. yOff shifts
+        // the card's centre vertically (zero in the classic fan, the carousel
+        // slope offset there).
+        auto project = [&](float lx, float ly, float cosY, float sinY, float xOff, float yOff, float zDepth,
+                          float& px, float& py, float& scale) {
+            float xp = lx * cosY;
+            float zp = -lx * sinY + zDepth;
+            scale = g.persp / (g.persp - zp);
+            px = cx + (xp + xOff) * scale;
+            py = cy + ly * scale + yOff;
         };
+
+        // A single card in the fan. Everything needed to re-project its texture
+        // (yaw, depth, offsets) is kept around so each slice of the quad can be
+        // projected exactly the same way a full quad would be.
+        struct FlowCard {
+            int rom;
+            float d;          // signed distance from the centre (slots)
+            float cosY, sinY; // rotation around the vertical axis
+            float xOff, yOff, zDepth;
+            float lw, lh;     // local half extents of the card (fan vs carousel size)
+            float cL, cR;     // x extent of the projected quad (left, right)
+            float yTL, yTR;   // top edge corners
+            float yBL, yBR;   // bottom edge corners
+            int bright;       // vertex color brightness (0..255)
+            float fade;       // edge fade (0..1): 1 inside the fan, 0 past its edge
+            SDL_Texture* tex; // real art or baked placeholder (may be null)
+        };
+        // Per-system theme colour for the caption and the placeholder covers.
+        uint32_t flowColor = cfg.themeLayout.romListTextColor;
+        if (st.curSysConfig) {
+            auto sysIt = cfg.systemThemeLayouts.find(st.curSysConfig->name);
+            if (sysIt != cfg.systemThemeLayouts.end()) flowColor = sysIt->second.romListTextColor;
+        }
 
         std::vector<FlowCard> cards;
         int firstSlot = (int)std::floor(centerPos) - g.sides - 1;
         int lastSlot  = (int)std::ceil(centerPos) + g.sides + 1;
         for (int slot = firstSlot; slot <= lastSlot; ++slot) {
             if (!cyclic && (slot < 0 || slot >= total)) continue;
+            // The carousel window stops just past the deck's edge: the edge fade
+            // zeroes covers beyond sides+1, so building further out would only
+            // draw invisible strips and clutter the band mid-swing.
+            if (carousel && std::fabs((float)slot - centerPos) > g.sides + 1.05f) continue;
             int romIdx = cyclic ? wrapIndex(slot, total) : slot;
-            cards.push_back(cardQuad(romIdx, (float)slot - centerPos));
-        }
-        // Outermost covers first so the ones nearer the centre overlap them.
-        std::sort(cards.begin(), cards.end(), [](const FlowCard& a, const FlowCard& b) {
-            return std::fabs(a.d) > std::fabs(b.d);
-        });
+            float pos = (float)slot - centerPos;
+            float absPos = std::fabs(pos);
 
-        uint32_t flowColor = cfg.themeLayout.romListTextColor;
-        if (st.curSysConfig) {
-            auto sysIt = cfg.systemThemeLayouts.find(st.curSysConfig->name);
-            if (sysIt != cfg.systemThemeLayouts.end()) flowColor = sysIt->second.romListTextColor;
-        }
-        SDL_Rect fanClip{(int)g.area.x, g.bandTop - 8,
-                         (int)g.area.w, g.maxH + g.fanDepth + 8};
-        SDL_RenderSetClipRect(ui.getRenderer(), &fanClip);
-
-        auto drawQuad = [&](const FlowCard& c, SDL_Texture* tex, bool mirrored) {
-            SDL_Vertex vv[4];
-            float ty[4];
-            for (int i = 0; i < 4; ++i) {
-                ty[i] = mirrored ? c.ry[i] : c.y[i];
-                vv[i].position.x = c.x[i];
-                vv[i].position.y = ty[i];
-                Uint8 dim = (Uint8)std::lround(255.0f * c.bright);
-                vv[i].color.r = dim; vv[i].color.g = dim; vv[i].color.b = dim; vv[i].color.a = 255;
-                vv[i].tex_coord.x = c.u[i];
-                // The mirrored bitmap is already flipped, so the card's own top row
-                // lands at the bottom of the reflection.
-                vv[i].tex_coord.y = mirrored ? 1.0f - c.v[i] : c.v[i];
+            // Art for this slot; a title without artwork gets a baked
+            // placeholder so the fan shows proper covers even on systems
+            // that have no images scraped (the flat no-art box in the draw
+            // loop is only the last resort if the placeholder fails).
+            SDL_Texture* tex = st.curSysConfig
+                                   ? st.covers.loadCover(*st.curSysConfig,
+                                                         st.roms[romIdx])
+                                   : nullptr;
+            if (!tex && st.curSysConfig) {
+                tex = st.covers.placeholderCover(
+                    fnv1a(st.curSysConfig->name) * 131u + fnv1a(st.roms[romIdx]),
+                    romLabel(st, st.roms[romIdx], cfg),
+                    ui.fontPaths[(int)Face::BODY], hex(0x1A232E),
+                    hex(0x394453), hex(cfg.highlightColor), hex(flowColor));
             }
-            if (SDL_RenderGeometry(ui.getRenderer(), tex, vv, 4, quadIdx, 6) != 0) {
-                // No geometry support: fall back to the upright bounding box.
-                if (!tex) return;
-                float top = std::min(std::min(ty[0], ty[1]), std::min(ty[2], ty[3]));
-                float bot = std::max(std::max(ty[0], ty[1]), std::max(ty[2], ty[3]));
-                SDL_Rect rc{(int)std::lround(c.left), (int)std::lround(top),
-                            (int)std::lround(c.right - c.left), (int)std::lround(bot - top)};
-                SDL_RenderCopy(ui.getRenderer(), tex, nullptr, &rc);
+
+            float xOff, yOff, zDepth, yaw, lw, lh;
+            float k = 0.0f;   // pose factor: turn/recede/dim progress (classic)
+            if (!carousel) {
+                // Turn first, then slide: k runs 0 at the centre to 1 at
+                // turnSpan slots out and stays 1 beyond. The cover finishes
+                // its turn (and its recede and its dim) before it reaches the
+                // neighbour's slot, so when the crossing pair swaps order at
+                // |d| = 0.5 both are already at the full fan pose - and at
+                // 60 degrees the projected gap between them is ~47 px
+                // (measured on the 640x480 canvas, box 405 px), so the swap
+                // happens without the planes overlapping and nothing pops.
+                // From |d| = turnSpan on the cover carries the fan pose - the
+                // same yaw and depth as the resting side covers - so mover and
+                // fan are parallel planes, which never intersect: a moving
+                // cover cannot cut through the background. The spring
+                // (critically damped, omega = speed) is the only easing in the
+                // motion. Side covers lean with the inner edge - the edge
+                // facing the centre - towards the viewer, the reference
+                // coverflow orientation. Sign follows the side: positive yaw
+                // leans a right-hand card's left (inner) edge in, negative yaw
+                // leans a left-hand card's right (inner) edge in.
+                float side = pos < 0 ? -1.0f : 1.0f;
+                k = std::min(absPos / g.turnSpan, 1.0f);
+                yaw = side * g.rotation * k;
+                // Horizontal offset: the neighbours travel centerGap out, then
+                // stackSpacing per card beyond it.
+                xOff = absPos < 1.0f ? pos * g.centerGap
+                                     : side * (g.centerGap +
+                                               (absPos - 1.0f) * g.stackSpacing);
+                // Depth: the selected cover is the closest; the others recede
+                // to the fixed stand-off together with the turn and stay there.
+                zDepth = -g.recede * k;
+                yOff = 0.0f;
+                lw = (float)coverHalfW;
+                lh = (float)coverHalfH;
+            } else {
+                // Carousel: no turn - the covers face the viewer and the deck
+                // reads through its diagonal placement, its size and its light.
+                // Covers still to come hang below the hero along the slope;
+                // covers already passed climb above it and dim towards the
+                // background, so the deck reads one way at a time.
+                yaw = 0.0f;
+                xOff = (carTopX - (float)cx) - pos * carStepX;
+                yOff = (carTopY - (float)cy) + cfSlope * pos * carStepY;
+                zDepth = -carRecede * flowRamp(absPos, 0.0f, 1.2f);
+                lw = carHalfW;
+                lh = carHalfH;
+            }
+
+            float cosY = std::cos(yaw * (float)M_PI / 180.0f);
+            float sinY = std::sin(yaw * (float)M_PI / 180.0f);
+
+            float xTL, yTL, xTR, yTR, xBR, yBR, xBL, yBL, scale;
+            project(-lw, -lh, cosY, sinY, xOff, yOff, zDepth, xTL, yTL, scale);
+            project(lw, -lh, cosY, sinY, xOff, yOff, zDepth, xTR, yTR, scale);
+            project(lw, lh, cosY, sinY, xOff, yOff, zDepth, xBR, yBR, scale);
+            project(-lw, lh, cosY, sinY, xOff, yOff, zDepth, xBL, yBL, scale);
+
+            FlowCard c;
+            c.rom = romIdx;
+            c.d = pos;
+            c.cosY = cosY; c.sinY = sinY;
+            c.xOff = xOff; c.yOff = yOff; c.zDepth = zDepth;
+            c.lw = lw; c.lh = lh;
+            c.cL = std::min(xTL, xBL);
+            c.cR = std::max(xTR, xBR);
+            c.yTL = yTL; c.yTR = yTR; c.yBL = yBL; c.yBR = yBR;
+            // Brightness: full at the centre, the side covers' rest brightness
+            // one pose-step out, eased with the same factor as the pose (the
+            // turn span in the classic fan, one slot in the carousel) - the
+            // dim finishes with the turn and the row stays even beyond it.
+            float bk = carousel ? std::min(absPos, 1.0f) : k;
+            int bright = (int)((float)g.sideBright +
+                               (255.0f - (float)g.sideBright) * (1.0f - bk));
+            if (carousel) {
+                // Covers already passed dim towards nothing, so the deck reads
+                // one way at a time: what is on the turntable and what is coming.
+                float up = pos * cfSlope;   // > 0: still to come, < 0: passed
+                if (up < 0.0f)
+                    bright = (int)((float)bright * std::max(0.10f, 1.0f + up * 0.9f));
+            }
+            // Edge fade: covers beyond the fan's edge fade to nothing, so at rest
+            // exactly `sides` covers show on each side. The extra slot (between
+            // sides and sides+1) exists only so a cover can slide in and out.
+            float fade = std::clamp((float)(g.sides + 1) - absPos, 0.0f, 1.0f);
+            // Round, don't truncate: a cover a hair past the fade-band edge would
+            // otherwise land one unit darker (127 vs 128) than its twin a hair
+            // inside it, and the resting row must read as perfectly even.
+            bright = (int)((float)bright * fade + 0.5f);
+            c.bright = bright;
+            c.fade = fade;
+            c.tex = tex;
+            cards.push_back(c);
+        }
+
+        // The fan is drawn as thin vertical strips of a quad. SDL_RenderGeometry
+        // interpolates texture UVs linearly in screen space, which folds a full
+        // quad along its diagonals: the top-right and bottom-left triangles are
+        // parameterised differently, and the texture looks sheared instead of
+        // oblique. A strip of near-rectangular quads (a few pixels wide) has a
+        // near-linear screen->texture mapping, so each strip looks like a proper
+        // piece of the tilted plane.
+        constexpr int kSlices = 16;
+        const int quadIdx[6] = {0, 1, 2, 0, 2, 3};
+        // One projected strip. Strips exist for texture mapping only - the draw
+        // order is per whole card, not per strip: cards sort outermost first
+        // (the centre last, on top) and all strips of a card are emitted
+        // together. The turn-first pose is what makes that safe: when the two
+        // crossing covers swap order at |d| = 0.5 both already carry the full
+        // fan pose, and the 60-degree turn leaves ~47 px between them (measured
+        // on the 640x480 canvas), so the flip is invisible; from there on the
+        // mover is parallel to the fan's planes (same yaw, same depth), which
+        // never intersect, and drawn over the covers further out - the state it
+        // lands in. The carousel keeps a pure per-card depth order: its deck is
+        // a real 3D line of covers.
+        struct FlowStrip {
+            int card;            // index into cards
+            int seq;             // emission index: deterministic within-card tiebreak
+            float xL, xR;        // screen-x range of the strip (overlap trace)
+            float zL, zR;        // camera-space depth at the strip's edges (overlap trace)
+            SDL_Vertex vv[4];
+            SDL_Texture* tex;
+        };
+        auto emitStrips = [&](bool mirrored, const std::vector<SDL_Texture*>& texPerCard,
+                              std::vector<FlowStrip>& out) {
+            for (int ci = 0; ci < (int)cards.size(); ++ci) {
+                SDL_Texture* tex = texPerCard[ci];
+                if (!tex) continue;
+                const FlowCard& c = cards[ci];
+                if (c.fade <= 0.0f) continue;   // fully faded out: nothing to draw
+                float halfW = c.lw, halfH = c.lh;
+                for (int i = 0; i < kSlices; ++i) {
+                    float u0 = (float)i / kSlices, u1 = (float)(i + 1) / kSlices;
+                    float lx0 = (u0 - 0.5f) * 2.0f * halfW, lx1 = (u1 - 0.5f) * 2.0f * halfW;
+                    float xTL, yTL, xTR, yTR, xBR, yBR, xBL, yBL, sc;
+                    project(lx0, -halfH, c.cosY, c.sinY, c.xOff, c.yOff, c.zDepth, xTL, yTL, sc);
+                    project(lx1, -halfH, c.cosY, c.sinY, c.xOff, c.yOff, c.zDepth, xTR, yTR, sc);
+                    project(lx1,  halfH, c.cosY, c.sinY, c.xOff, c.yOff, c.zDepth, xBR, yBR, sc);
+                    project(lx0,  halfH, c.cosY, c.sinY, c.xOff, c.yOff, c.zDepth, xBL, yBL, sc);
+                    float y0T = mirrored ? yBL : yTL, y0B = mirrored ? yBL + g.reflH : yBL;
+                    float y1T = mirrored ? yBR : yTR, y1B = mirrored ? yBR + g.reflH : yBR;
+                    float x0Top = mirrored ? xBL : xTL,  x1Top = mirrored ? xBR : xTR;
+                    float x0Bot = mirrored ? xBL : xBL,  x1Bot = mirrored ? xBR : xBR;
+                    SDL_Vertex vv[4];
+                    vv[0].position.x = x0Top; vv[0].position.y = y0T;
+                    vv[1].position.x = x1Top; vv[1].position.y = y1T;
+                    vv[2].position.x = x1Bot; vv[2].position.y = y1B;
+                    vv[3].position.x = x0Bot; vv[3].position.y = y0B;
+                    Uint8 dim = (Uint8)c.bright;
+                    Uint8 alpha = (Uint8)(c.fade * 255.0f);
+                    for (int k = 0; k < 4; ++k) {
+                        vv[k].color.r = dim; vv[k].color.g = dim; vv[k].color.b = dim; vv[k].color.a = alpha;
+                    }
+                    vv[0].tex_coord.x = u0; vv[0].tex_coord.y = 0.0f;
+                    vv[1].tex_coord.x = u1; vv[1].tex_coord.y = 0.0f;
+                    vv[2].tex_coord.x = u1; vv[2].tex_coord.y = 1.0f;
+                    vv[3].tex_coord.x = u0; vv[3].tex_coord.y = 1.0f;
+                    FlowStrip s;
+                    s.card = ci;
+                    s.seq = (int)out.size();
+                    // The strip's screen-x range with the camera-space depth at
+                    // its two edges - used by the overlap trace only. Depth is
+                    // linear in lx across a strip and screen-x is monotonic in
+                    // lx here, so the edge values interpolate.
+                    float zpl0 = -lx0 * c.sinY + c.zDepth;
+                    float zpl1 = -lx1 * c.sinY + c.zDepth;
+                    if (xTL <= xTR) { s.xL = xTL; s.xR = xTR; s.zL = zpl0; s.zR = zpl1; }
+                    else            { s.xL = xTR; s.xR = xTL; s.zL = zpl1; s.zR = zpl0; }
+                    s.tex = tex;
+                    for (int k = 0; k < 4; ++k) s.vv[k] = vv[k];
+                    out.push_back(s);
+                }
             }
         };
 
-        for (const FlowCard& c : cards) {
-            SDL_Texture* tex = st.curSysConfig ? st.covers.loadCover(*st.curSysConfig, st.roms[c.rom])
-                                               : nullptr;
-            if (tex) {
-                drawQuad(c, tex, false);
-            } else {
-                // No artwork for this title: a plain card, same shape as the rest.
-                SDL_Vertex vv[4];
-                uint32_t col = (c.rom == st.idx) ? cfg.highlightColor : 0x394453;
-                for (int i = 0; i < 4; ++i) {
-                    vv[i].position.x = c.x[i];
-                    vv[i].position.y = c.y[i];
-                    vv[i].color.r = (Uint8)((col >> 16) & 0xFF);
-                    vv[i].color.g = (Uint8)((col >> 8) & 0xFF);
-                    vv[i].color.b = (Uint8)(col & 0xFF);
-                    vv[i].color.a = 255;
-                    vv[i].tex_coord.x = vv[i].tex_coord.y = 0.0f;
-                }
-                if (SDL_RenderGeometry(ui.getRenderer(), nullptr, vv, 4, quadIdx, 6) != 0)
-                    ui.box((int)c.left, (int)c.y[0], (int)(c.right - c.left), (int)(c.y[3] - c.y[0]),
-                           hex(0x1A232E), hex(cfg.highlightColor), 1);
-                int noArtSz = clampi(fontPx(cfg, 0.040, cfg.titleScale), 10, 22);
-                ui.textFit((int)std::lround((c.left + c.right) / 2.0),
-                           (int)std::lround((c.y[0] + c.y[3]) / 2.0),
-                           (int)(c.right - c.left) - 10,
-                           romLabel(st, st.roms[c.rom], cfg), noArtSz,
-                           hex(c.rom == st.idx ? cfg.highlightColor : flowColor),
-                           Face::DISPLAY, Align::CENTER);
-            }
-            // A hair of shadow along each cover's own bottom edge keeps the reflection
-            // from reading as a continuation of the artwork. It is drawn in the same
-            // painter order as the cards, so an inner cover hides its neighbour's line.
-            SDL_Vertex lv[4];
-            lv[0].position.x = c.x[3]; lv[0].position.y = c.y[3] - 1.0f;
-            lv[1].position.x = c.x[2]; lv[1].position.y = c.y[2] - 1.0f;
-            lv[2].position.x = c.x[2]; lv[2].position.y = c.y[2] + 0.5f;
-            lv[3].position.x = c.x[3]; lv[3].position.y = c.y[3] + 0.5f;
-            for (int i = 0; i < 4; ++i) {
-                lv[i].color.r = 0; lv[i].color.g = 0; lv[i].color.b = 0; lv[i].color.a = 110;
-                lv[i].tex_coord.x = lv[i].tex_coord.y = 0.0f;
-            }
-            if (SDL_RenderGeometry(ui.getRenderer(), nullptr, lv, 4, quadIdx, 6) != 0)
-                ui.rect((int)c.left, (int)std::lround(c.y[3]), (int)(c.right - c.left) + 1, 1,
-                        hex(0x000000, 90));
-        }
-
-        // Reflections. Each cover mirrors into the floor it stands on; the mirrored
-        // bitmap is built once per cover and already fades out towards its bottom,
-        // so the vertex colour only carries the dimming of the side covers.
-        for (const FlowCard& c : cards) {
-            uint32_t hsh = st.curSysConfig ? fnv1a(st.curSysConfig->name) * 131u + fnv1a(st.roms[c.rom]) : 0u;
+        // Textures per card: the resolved cover (with placeholder) and the baked
+        // mirrored reflection, if there is one (reflection = 0 skips the bake).
+        std::vector<SDL_Texture*> coverTex(cards.size(), nullptr);
+        std::vector<SDL_Texture*> reflTex(cards.size(), nullptr);
+        for (size_t i = 0; i < cards.size(); ++i) {
+            coverTex[i] = cards[i].tex;
+            if (g.reflH <= 0) continue;
+            uint32_t hsh = st.curSysConfig ? fnv1a(st.curSysConfig->name) * 131u + fnv1a(st.roms[cards[i].rom]) : 0u;
             int rw = 0, rh = 0;
-            SDL_Texture* refl = st.covers.reflection(hsh, rw, rh);
-            if (refl && rw > 0 && rh > 0) drawQuad(c, refl, true);
+            reflTex[i] = st.covers.reflection(hsh, rw, rh);
+            if (!reflTex[i] || rw <= 0 || rh <= 0) reflTex[i] = nullptr;
         }
 
-        // The selected cover: upright, full brightness, and the star badge if marked.
-        FlowCard sel = cardQuad(st.idx, 0.0f);
-        if (isFavorite(st, st.roms[st.idx])) {
-            int sr = clampi((int)(sel.y[3] - sel.y[0]) * 0.11f, 4, 9);
-            int sx = (int)std::lround(sel.x[0]) + sr + 3;
-            int sy = (int)std::lround(sel.y[0]) + sr + 3;
+        // Every strip of every card, reflections and covers as separate passes.
+        std::vector<FlowStrip> reflStrips, coverStrips;
+        if (g.reflH > 0) emitStrips(true, reflTex, reflStrips);
+        emitStrips(false, coverTex, coverStrips);
+        // Draw order, per whole card, far to near: the carousel sorts by the
+        // card's depth (its deck is a real 3D line of covers, so depth order is
+        // the deck order); the classic fan sorts by |d|, outermost first, so
+        // the centre comes last (on top) and inner covers are drawn over outer
+        // ones. The seq tiebreak keeps a card's strips together and the order
+        // deterministic where two cards share a key (the fan's mirrored pairs).
+        auto byCard = [&](const FlowStrip& a, const FlowStrip& b) {
+            if (carousel) {
+                float za = cards[a.card].zDepth, zb = cards[b.card].zDepth;
+                if (za != zb) return za < zb;       // far (more negative) first
+            } else {
+                float da = std::fabs(cards[a.card].d), db = std::fabs(cards[b.card].d);
+                if (da != db) return da > db;       // outermost first
+            }
+            return a.seq < b.seq;
+        };
+        std::sort(reflStrips.begin(), reflStrips.end(), byCard);
+        std::sort(coverStrips.begin(), coverStrips.end(), byCard);
+
+        if (getenv("LAUNCHER_DEBUG")) {
+            // Overlap trace, per column: at every column of the fan, which card
+            // is drawn on top vs which is truly the nearest (max depth of the
+            // planes covering that column). A mismatch with a real depth gap
+            // (>= 16 units - not a crossing seam where two planes meet and
+            // either order reads the same) is a visible wrong overlap.
+            // Pairs where the drawn card is the INNER one (smaller |d|) than
+            // the truly-nearest card are the settled design layering: the fan
+            // rule draws inner covers over outer ones, and at the same screen
+            // x the outer cover's turned-in edge sits nearer the camera - the
+            // reference fan look (the resting fan has always done this; the
+            // trace used to exclude it as fanfan). Whole-card |d| order makes
+            // the drawn card the innermost one covering a column by
+            // construction, so mism below can only be an OUTER card drawn over
+            // an inner one - a real bug, expected 0.
+            //   ovlcol: mism=N seam=M design=K w=W px=P d=D t=T
+            // (d/t = roms drawn / truly front at the first mismatch column;
+            //  w = widest contiguous wrong band in 2-px columns)
+            float pxmin = 1e9f, pxmax = -1e9f;
+            for (const FlowCard& c : cards) {
+                if (c.fade <= 0.0f) continue;
+                pxmin = std::min(pxmin, c.cL);
+                pxmax = std::max(pxmax, c.cR);
+            }
+            if (pxmax > pxmin) {
+                std::vector<float> cardZ(cards.size());
+                int mism = 0, seam = 0, design = 0, maxW = 0, run = 0, firstPx = -1;
+                int drawnRom = -1, trueRom = -1;
+                for (float px = std::ceil(pxmin); px <= pxmax; px += 2.0f) {
+                    std::fill(cardZ.begin(), cardZ.end(), -1e9f);
+                    int drawn = -1;
+                    for (const FlowStrip& s : coverStrips) {
+                        if (px < s.xL || px > s.xR) continue;
+                        float f = (s.xR > s.xL) ? (px - s.xL) / (s.xR - s.xL) : 0.0f;
+                        float z = s.zL + f * (s.zR - s.zL);
+                        if (z > cardZ[s.card]) cardZ[s.card] = z;
+                        drawn = s.card;   // sorted far-to-near: last covering = on top
+                    }
+                    int trueCard = -1;
+                    float zTrue = -1e9f;
+                    for (size_t ci = 0; ci < cards.size(); ++ci)
+                        if (cardZ[ci] > zTrue) { zTrue = cardZ[ci]; trueCard = (int)ci; }
+                    if (drawn < 0 || trueCard < 0 || drawn == trueCard) { run = 0; continue; }
+                    if (!carousel && std::fabs(cards[drawn].d) < std::fabs(cards[trueCard].d)) {
+                        design++; run = 0; continue;   // inner-over-outer fan layering
+                    }
+                    if (zTrue - cardZ[drawn] < 16.0f) { seam++; run = 0; continue; }
+                    mism++;
+                    if (firstPx < 0) {
+                        firstPx = (int)px;
+                        drawnRom = cards[drawn].rom;
+                        trueRom = cards[trueCard].rom;
+                    }
+                    run++;
+                    maxW = std::max(maxW, run);
+                }
+                std::fprintf(stderr, "ovlcol: mism=%d seam=%d design=%d w=%d px=%d d=%d t=%d\n",
+                             mism, seam, design, maxW, firstPx, drawnRom, trueRom);
+            }
+            // Swap trace (classic flow only - the carousel deck overlaps by
+            // design and orders by depth): the two covers crossing the centre
+            // - one leaving (d in (0,1) or (-1,0); the exact sides depend on
+            // the step direction) and one arriving. Their on-screen x overlap
+            // and which one is drawn on top (the smaller |d|, per the draw
+            // order). The order flips when they exchange |d| = 0.5; the
+            // turn-first pose leaves a gap between them there (measured
+            // ~47 px at 60 degrees on the 640x480 canvas), so the flip must
+            // happen with ovl <= 0.
+            //   swap: a=ROM d=+0.42 b=ROM d=-0.58 ovl=-12.3 top=a
+            if (!carousel) {
+                const FlowCard* A = nullptr;   // crossing pair, d > 0
+                const FlowCard* B = nullptr;   // crossing pair, d < 0
+                for (const FlowCard& c : cards) {
+                    if (c.fade <= 0.0f) continue;
+                    if (c.d > 0.0f && c.d < 1.0f && (!A || c.d < A->d)) A = &c;
+                    if (c.d < 0.0f && c.d > -1.0f && (!B || c.d > B->d)) B = &c;
+                }
+                if (A && B) {
+                    float ovl = std::min(A->cR, B->cR) - std::max(A->cL, B->cL);
+                    bool aTop = std::fabs(A->d) < std::fabs(B->d);
+                    std::fprintf(stderr, "swap: a=%d d=%+.3f b=%d d=%+.3f ovl=%.1f top=%c\n",
+                                 A->rom, A->d, B->rom, B->d, ovl, aTop ? 'a' : 'b');
+                }
+            }
+        }
+
+        SDL_Rect fanClip{(int)g.area.x, g.bandTop - 8,
+                         (int)g.area.w, g.maxH + g.reflH + 8};
+        SDL_RenderSetClipRect(ui.getRenderer(), &fanClip);
+
+        // Reflections first (behind), then covers - each pass far to near by depth.
+        bool geoOk = true;
+        for (const FlowStrip& s : reflStrips) {
+            if (SDL_RenderGeometry(ui.getRenderer(), s.tex, s.vv, 4, quadIdx, 6) != 0) {
+                geoOk = false;
+                break;
+            }
+        }
+        if (geoOk) {
+            for (const FlowStrip& s : coverStrips) {
+                if (SDL_RenderGeometry(ui.getRenderer(), s.tex, s.vv, 4, quadIdx, 6) != 0) {
+                    geoOk = false;
+                    break;
+                }
+            }
+        }
+        if (!geoOk) {
+            // No geometry support: whole-card upright bounding boxes, far to near.
+            std::vector<int> order(cards.size());
+            for (size_t i = 0; i < order.size(); ++i) order[i] = (int)i;
+            std::sort(order.begin(), order.end(), [&](int a, int b) {
+                return std::fabs(cards[a].d) > std::fabs(cards[b].d);
+            });
+            for (int pass = 0; pass < 2; ++pass) {   // 0 = reflections, 1 = covers
+                for (int ci : order) {
+                    const FlowCard& c = cards[ci];
+                    SDL_Texture* tex = pass == 0 ? reflTex[ci] : c.tex;
+                    if (!tex) continue;
+                    float top = std::min(std::min(c.yTL, c.yTR), std::min(c.yBL, c.yBR));
+                    float bot = std::max(std::max(c.yTL, c.yTR), std::max(c.yBL, c.yBR));
+                    if (pass == 0) {
+                        top = std::min(c.yBL, c.yBR);
+                        bot = std::max(c.yBL, c.yBR) + g.reflH;
+                    }
+                    SDL_Rect rc{(int)std::lround(c.cL), (int)std::lround(top),
+                                (int)std::lround(c.cR - c.cL), (int)std::lround(bot - top)};
+                    SDL_RenderCopy(ui.getRenderer(), tex, nullptr, &rc);
+                }
+            }
+        }
+
+        // Last resort for a card that could not get any texture at all (the baked
+        // placeholder failing): a plain upright card with the title.
+        for (const FlowCard& c : cards) {
+            if (c.tex) continue;
+            bool sel = (c.rom == st.idx);
+            int x0 = (int)std::lround(c.cL);
+            int x1 = (int)std::lround(c.cR);
+            int top = (int)std::lround(std::min(std::min(c.yTL, c.yTR), std::min(c.yBL, c.yBR)));
+            int bot = (int)std::lround(std::max(std::max(c.yTL, c.yTR), std::max(c.yBL, c.yBR)));
+            ui.box(x0, top, x1 - x0, bot - top, hex(0x1A232E),
+                   hex(sel ? cfg.highlightColor : 0x394453), 1);
+            int noArtSz = clampi(fontPx(cfg, 0.040, cfg.titleScale), 10, 22);
+            ui.textFit((x0 + x1) / 2, (top + bot) / 2, x1 - x0 - 12,
+                       romLabel(st, st.roms[c.rom], cfg), noArtSz,
+                       hex(sel ? cfg.highlightColor : flowColor),
+                       Face::DISPLAY, Align::CENTER);
+        }
+
+        // The star badge on the selected cover, if marked as a favourite.
+        for (const FlowCard& c : cards) {
+            if (c.rom != st.idx) continue;
+            if (!isFavorite(st, st.roms[st.idx])) break;
+            int sr = clampi((int)(g.maxH * 0.09f), 4, 9);
+            int sx = (int)std::lround(c.cL) + sr + 3;
+            int sy = (int)std::lround(c.yTL) + sr + 3;
             drawFilledCircle(ui, sx, sy, sr + 1, hex(0x141a22, 190));
             drawStar(ui, sx, sy, sr, hex(cfg.highlightColor, 240));
         }
         SDL_RenderSetClipRect(ui.getRenderer(), nullptr);
 
-        // Caption: just the title. Where the title sits in the system - index/total,
-        // year, genre - is read out in the header now, so this line only has to fit
-        // between the reflections and the hint bar.
+        // Caption: just the title, centered under the fan. Where the title sits
+        // in the system - year, genre, index/total - is read out in the header.
         int titleSz = clampi(fontPx(cfg, 0.052, cfg.titleScale), 12, 26);
         int titleH = ui.textH(titleSz, Face::DISPLAY);
         int titleY = g.captionY;
         if (titleY + titleH > cfg.logicalH - g.hintReserve)
             titleY = cfg.logicalH - g.hintReserve - titleH;
-        if (titleY < floorY + 2) titleY = floorY + 2;
         std::string title = romLabel(st, st.roms[st.idx], cfg);
         ui.textFit(cx, titleY, (int)g.area.w - 8, title, titleSz, hex(flowColor),
                    Face::DISPLAY, Align::CENTER);
@@ -5377,7 +5878,7 @@ if (shadowOn) {
             if (sysIt != cfg.systemThemeLayouts.end()) arrowCol = sysIt->second.arrowColor;
         }
         int arrowFont = clampi(fontPx(cfg, 0.03, cfg.chromeScale), 10, 20);
-        int arrowY = floorY - g.maxH / 2;
+        int arrowY = g.bandTop + g.maxH / 2;
         bool moreLeft = cyclic || st.idx > 0;
         bool moreRight = cyclic || st.idx < total - 1;
         // A dark backing so the glyph still reads where a cover runs to the edge.
@@ -5395,15 +5896,16 @@ if (shadowOn) {
         }
 
         if (getenv("LAUNCHER_DEBUG")) {
-            std::fprintf(stderr, "coverflow: sides=%d yaw=%d gap=%d stack=%d box=%dx%d "
-                                 "band=%d caption=%d depth=%d anim=%.2f target=%d cards=%zu\n",
-                         g.sides, g.yaw, g.gap, g.stack, g.maxW, g.maxH,
-                         g.bandTop, g.captionY, g.fanDepth, st.scrollAnimX, st.scrollX, cards.size());
+            std::fprintf(stderr, "coverflow: %s sides=%d rotation=%.0f recede=%.0f gap=%.1f stack=%.1f box=%dx%d band=%d caption=%d anim=%.2f target=%d side=%+.2f cards=%d turn=%.2f persp=%d bright=%d speed=%.1f refl=%.2f dir=%s\n",
+                         carousel ? "carousel" : "flow", g.sides, g.rotation, g.recede, g.centerGap, g.stackSpacing,
+                         g.maxW, g.maxH, g.bandTop, g.captionY, st.scrollAnimX, st.scrollX, cfSlope, (int)cards.size(),
+                         g.turnSpan, g.persp, g.sideBright, g.speed, cfg.cflow.reflection,
+                         cfg.cflow.carouselUpRight ? "up-right" : "up-left");
             for (const FlowCard& c : cards)
-                std::fprintf(stderr, "  card d=%+.2f x=[%.1f,%.1f] hL=%.1f hR=%.1f "
-                                     "bot=%.1f/%.1f bright=%.2f\n",
-                             c.d, c.x[0], c.x[1], c.y[3] - c.y[0], c.y[2] - c.y[1],
-                             c.y[3], c.y[2], c.bright);
+                std::fprintf(stderr, "  card d=%+.2f yaw=%.2f z=%.1f x=[%.1f,%.1f] y=[%.1f,%.1f] bright=%d fade=%.2f%s rom=%d\n",
+                             c.d, std::atan2(c.sinY, c.cosY) * 180.0f / (float)M_PI, c.zDepth,
+                             c.cL, c.cR, c.yTL, c.yBR, c.bright, c.fade,
+                             c.rom == st.idx ? " (selected)" : "", c.rom);
         }
     }
 
@@ -5465,6 +5967,7 @@ static void enterRomView(AppState& st, AppConfig& cfg, int sysIdx) {
     // resume.ini as well, so a cover flow set up once looks the same next time.
     if (sit != st.selBySystem.end()) {
         if (sit->second.sides > 0) viewSettings(st).sides = sit->second.sides;
+        if (sit->second.flowStyle > 0) viewSettings(st).flowStyle = sit->second.flowStyle;
         if (sit->second.wrap >= 0) viewSettings(st).wrap = sit->second.wrap;
     }
     st.coverFlowView = mode == 3;

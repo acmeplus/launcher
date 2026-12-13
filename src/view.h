@@ -19,6 +19,7 @@ struct ViewSettings {
     int lines = 0;    // rom lines shown in the list view
     int maxLines = 0; // how many lines actually fit in the current list layout
     int sides = 0;    // cover flow: covers fanned out on each side (0 = auto)
+    int flowStyle = 0; // cover flow: 0 = classic fan, 1 = diagonal carousel
     int wrap = -1;    // -1 = theme default, 0 = off, 1 = cyclic strip
     int art = -1;     // selected art kind (index into artNames), -1 = auto
     std::vector<std::string> artNames;  // art kinds this screen has art for
@@ -73,7 +74,7 @@ public:
     const ViewSettings& settings() const { return s; }
 
 private:
-    enum class Kind { View, Show, Tiles, Cols, Rows, Lines, Sides, Wrap, Art, Core };
+    enum class Kind { View, Show, Tiles, Cols, Rows, Lines, Sides, FlowStyle, Wrap, Art, Core };
 
     struct Row {
         std::string label;

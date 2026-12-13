@@ -65,6 +65,10 @@ void ViewMenu::buildRows() {
         // Cover flow: one cover in the middle, this many fanned out on each side.
         int sides = s.sides > 0 ? std::min(s.sides, kSidesMax) : 2;
         rows.push_back({"SIDES", std::to_string(sides), Kind::Sides, kSidesMin, kSidesMax});
+        // How the fan moves: the classic cover flow slide, or the diagonal
+        // carousel where covers travel up the slope and the deck trails below.
+        rows.push_back({"STYLE", s.flowStyle > 0 ? "CAROUSEL" : "FLOW",
+                        Kind::FlowStyle, 0, 1});
     } else {
         int maxLines = s.maxLines > 0 ? s.maxLines : kListRowsMax;
         int lines = s.lines > 0 ? std::min(s.lines, maxLines) : maxLines;
@@ -172,6 +176,18 @@ bool ViewMenu::handleInput(int key) {
         if (s.wrap == on) return false;
         s.wrap = on;
         buildRows();
+        return true;
+    }
+
+    if (r.kind == Kind::FlowStyle) {
+        int on;
+        if (key == 3) on = 0;          // < = classic flow
+        else if (key == 4) on = 1;     // > = carousel
+        else on = s.flowStyle > 0 ? 0 : 1;   // A toggles
+        if (s.flowStyle == on) return false;
+        s.flowStyle = on;
+        buildRows();
+        if (debug()) std::fprintf(stderr, "view: style = %s\n", on ? "carousel" : "flow");
         return true;
     }
 
