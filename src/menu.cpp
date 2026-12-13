@@ -388,7 +388,7 @@ std::vector<MenuEntry> fallbackMenuEntries() {
   "entries": [
     {"label":"GAME","type":"menu","hint":"DPAD NAVIGATE  A CHANGE  B BACK","options":[{"label":"GAME","type":"command","value":"CONFIGGEN SYSTEM SETTINGS","set_command":"echo knulli game settings are handled by configgen"}]},
     {"label":"USER INTERFACE","type":"ui","hint":"DPAD  < > ADJUST  A CHANGE  B BACK"},
-    {"label":"SOUND","type":"sound","hint":"< > ADJUST  A MUTE"},
+    {"label":"SOUND","type":"sound","hint":"< > ADJUST  A MUTE/MUSIC"},
     {"label":"BRIGHTNESS","type":"brightness","hint":"< > ADJUST  A MAX"},
     {"label":"NETWORK","type":"wifi","hint":"DPAD NAVIGATE  A CHANGE  B BACK"},
     {"label":"QUIT","type":"power","hint":"A SELECT  B BACK"}
@@ -1043,6 +1043,13 @@ void Menu::refreshSoundCard() {
     mute.actionable = true;
     subPanel.rows.push_back(mute);
 
+    Row music;
+    music.label = "MUSIC";
+    music.value = musicOn ? "ON" : "OFF";
+    music.toggleable = true;
+    music.actionable = true;
+    subPanel.rows.push_back(music);
+
     subPanel.subtitle = "select + dpad up/down";
 }
 
@@ -1172,6 +1179,7 @@ void Menu::handleSubInput(int key) {
             if (debug()) std::fprintf(stderr, "volume: %d%%\n", volumePercent);
         } else if (key == 2) {
             if (row == "MUTE") muteOutput = !muteOutput;
+            else if (row == "MUSIC") musicOn = !musicOn;
             else if (row == "VOLUME") { volumePercent = 100; muteOutput = false; }
             if (debug()) std::fprintf(stderr, "sound: %s %d%%\n", row.c_str(), muteOutput ? 0 : volumePercent);
         }

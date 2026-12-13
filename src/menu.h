@@ -114,9 +114,17 @@ public:
 
     // SOUND card: the global mixer level. It is the same state the launcher keeps
     // in cfg.volume / cfg.volumeMuted and mirrors into volume.ini for the RetroArch
-    // OSS driver, which re-reads that file while a game is running.
+    // OSS driver, which re-reads that file while a game is running. The card's
+    // MUSIC row is the background-music toggle (cfg.musicEnabled, remembered in
+    // volume.ini like the level); the player itself lives in main.cpp.
     int soundVolume() const { return volumePercent; }
     bool soundMuted() const { return muteOutput; }
+    bool musicEnabled() const { return musicOn; }
+    void setMusicEnabled(bool on) {
+        musicOn = on;
+        if (submenuIndex >= 0 && mainPanel.rows[submenuIndex].label == "SOUND")
+            refreshSoundCard();
+    }
     void setSoundSettings(int vol, bool mute) {
         volumePercent = vol < 0 ? 0 : (vol > 100 ? 100 : vol);
         muteOutput = mute;
@@ -218,9 +226,11 @@ private:
     int highlightIndex = 0;
     std::string highlightLabel = "YELLOW";
 
-    // SOUND card state: the global output level and the mute switch.
+    // SOUND card state: the global output level, the mute switch and the
+    // background-music toggle.
     int volumePercent = 100;
     bool muteOutput = false;
+    bool musicOn = true;
 
     // BRIGHTNESS card state: the LCD backlight level in percent of the PWM range.
     int brightnessPercent = 100;

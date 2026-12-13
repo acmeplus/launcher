@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <ctime>
 #include <fstream>
+#include <sstream>
 #include <malloc.h>
 #include <string>
 #include <thread>
@@ -23,6 +24,7 @@
 #include "launch.h"
 #include "menu.h"
 #include "view.h"
+#include "music.h"
 
 // ================================================================== config
 
@@ -135,6 +137,10 @@ struct AppConfig {
     // [settings] lcdBrightness). The gl5201 node takes 0..max_brightness (160 on
     // this board); the dial floor is 15% because the PWM flickers below ~24 counts.
     int lcdBrightness = 100;
+    // Background music: 1 = play the knulli track collection
+    // (/usr/share/knulli/music) through SDL2_mixer, 0 = off. config.ini seeds
+    // it, the SOUND card's MUSIC row toggles it, volume.ini remembers it.
+    int musicEnabled = 1;
     // The volume/brightness change notification, drawn like knulli-overlay's
     // level card: a rounded panel in the top right corner under the status
     // cluster, with an icon, segment bars filling from the bottom and the value
@@ -416,6 +422,11 @@ static void parseSettings(const std::string& baseDir, AppConfig& cfg) {
             if (settings.count("lcdBrightness")) {
                 int b = clampi(std::atoi(trim(settings["lcdBrightness"]).c_str()), 0, 100);
                 if (b > 0) cfg.lcdBrightness = b;
+            }
+            // Background music on/off (default on).
+            if (settings.count("music")) {
+                std::string v = lower(trim(settings["music"]));
+                cfg.musicEnabled = (v == "0" || v == "false" || v == "no" || v == "off") ? 0 : 1;
             }
             // stripLabels = all | selected. Anything else keeps the default.
             if (settings.count("stripLabels")) {
@@ -1068,6 +1079,18 @@ static void debugInputDevices() {
 
 static std::atomic<int> gVolume{100};
 static std::atomic<bool> gVolumeMuted{false};
+// Last non-zero level the launcher ever applied or adopted - the boot-time
+// safety net. A wedged sink reads 0% and sync adopts it honestly into
+// "volume" (the menu must show what the hardware shows), but that 0 must
+// never become the next boot's level: it boots into silence, and the
+// music-start snap that follows a 0 level turned it into a full-volume
+// blast instead (boots G and I, 2026-12-11). Only a move to a non-zero
+// level updates it, so a wedged boot cannot clobber it; volume.ini carries
+// it across reboots as "lastvol".
+static std::atomic<int> gLastVol{0};
+// Background-music toggle, mirrored into volume.ini next to the level (the
+// music section further down owns the player itself).
+static std::atomic<int> gMusicOn{1};
 
 static std::string volumePath(const AppConfig& cfg) {
     return joinPath(cfg.baseDir, "volume.ini");
@@ -1080,15 +1103,65 @@ static void writeVolumeFile(const AppConfig& cfg) {
     std::string tmp = path + ".new";
     std::ofstream f(tmp);
     if (!f) return;
-    f << "# Global output level, written by the launcher: Settings -> Sound, or\n"
-      << "# select + d-pad up/down. The RetroArch OSS driver re-reads it while a\n"
-      << "# game is running.\n";
+    f << "# Global output level and music toggle, written by the launcher:\n"
+      << "# Settings -> Sound, or select + d-pad up/down / the MUSIC row. The\n"
+      << "# RetroArch OSS driver re-reads volume while a game is running.\n";
     f << "[settings]\n";
     f << "volume = " << gVolume.load() << "\n";
     f << "mute = " << (gVolumeMuted.load() ? 1 : 0) << "\n";
+    f << "music = " << gMusicOn.load() << "\n";
+    f << "lastvol = " << gLastVol.load() << "\n";
     f.flush();
     f.close();
     if (rename(tmp.c_str(), path.c_str()) != 0) remove(tmp.c_str());
+}
+
+// Audio diagnostics trace: LAUNCHER_AUDIO_TRACE turns on exactly the
+// music/volume/gate debug lines without the full LAUNCHER_DEBUG firehose
+// (the per-frame coverflow dump), so a boot can be traced for the volume
+// settle race without flooding the log.
+static bool audioTrace() {
+    return getenv("LAUNCHER_DEBUG") != nullptr || getenv("LAUNCHER_AUDIO_TRACE") != nullptr;
+}
+
+// knulli's audio tool; LAUNCHER_VOL_TOOL overrides the path (testing on
+// machines without the knulli stack). LAUNCHER_VOL_SETTINGS_GET overrides
+// where the saved level is read from (the music gate uses it).
+static std::string volumeTool() {
+    const char* e = getenv("LAUNCHER_VOL_TOOL");
+    return (e && *e) ? std::string(e) : std::string("/usr/bin/knulli-audio");
+}
+static bool volumeToolAvailable() {
+    return access(volumeTool().c_str(), X_OK) == 0;
+}
+static std::string volumeSettingsGet() {
+    const char* e = getenv("LAUNCHER_VOL_SETTINGS_GET");
+    return (e && *e) ? std::string(e) : std::string("/usr/bin/knulli-settings-get-master");
+}
+
+// One tracked job at a time, same model as the brightness job: applying the
+// volume is a couple of pactl calls and dragging the dial fires several per
+// second; an intent that lands while the slot is busy waits in gVolPending
+// and goes out when the job is reaped - the latest intent wins. The child's
+// output goes nowhere: a failed pactl must not take the launcher down.
+struct VolumeJob {
+    pid_t pid = -1;
+    std::string cmds;
+};
+static VolumeJob gVolJob;
+static std::string gVolPending;
+
+static void volumeFork(const std::string& cmds) {
+    pid_t pid = fork();
+    if (pid < 0) return;
+    if (pid == 0) {
+        int null = open("/dev/null", O_WRONLY);
+        if (null >= 0) { dup2(null, 1); dup2(null, 2); }
+        execl("/bin/sh", "sh", "-c", cmds.c_str(), (char*)nullptr);
+        _exit(127);
+    }
+    gVolJob.pid = pid;
+    gVolJob.cmds = cmds;
 }
 
 static void setVolume(AppConfig& cfg, int volume, bool mute) {
@@ -1097,16 +1170,53 @@ static void setVolume(AppConfig& cfg, int volume, bool mute) {
     gVolumeMuted = mute;
     cfg.volume = volume;
     cfg.volumeMuted = mute;
+    if (volume > 0) gLastVol = volume;   // safety net: only non-zero levels count
     writeVolumeFile(cfg);
     char env[16];
     std::snprintf(env, sizeof(env), "%d", mute ? 0 : volume);
     setenv("NGM_VOLUME", env, 1);
     setenv("NGM_VOLUME_FILE", volumePath(cfg).c_str(), 1);
-    if (getenv("LAUNCHER_DEBUG"))
-        std::fprintf(stderr, "volume: %d%%%s\n", volume, mute ? " muted" : "");
+    // On knulli boards the sink IS the volume: push the level (and the mute
+    // state) through knulli-audio - the same entry point S27/S31 use - and
+    // remember the level in knulli.conf's audio.volume so the boot service
+    // and ES see the same number the launcher showed. The unmute after a
+    // level change is a no-op when the sink is already unmuted, and the d-pad
+    // un-mutes in the UI, so a level change always un-mutes too. Without the
+    // tool (dev machines, boards outside knulli) NGM_VOLUME above is the
+    // whole story - nothing else to apply.
+    if (volumeToolAvailable()) {
+        std::string tool = "'" + volumeTool() + "'";
+        std::string cmds = mute
+            ? tool + " setSystemVolume mute"
+            : tool + " setSystemVolume " + std::to_string(volume) +
+              "; " + tool + " setSystemVolume unmute"
+              "; '/usr/bin/knulli-settings-set' audio.volume " + std::to_string(volume);
+        if (gVolJob.pid > 0) gVolPending = cmds;   // latest intent wins
+        else volumeFork(cmds);
+    }
+    if (audioTrace())
+        std::fprintf(stderr, "volume: %d%%%s%s\n", volume, mute ? " muted" : "",
+                     volumeToolAvailable() ? " via knulli-audio" : "");
 }
 
 // config.ini seeds the level, volume.ini from an earlier session wins.
+// A 0 in volume.ini is never trusted at boot: a wedged sink reads 0% and the
+// sync adopts it into the file (boots F and H, 2026-12-11), and booting from
+// 0 means silence - or, with the music-start snap, a blast. The fallback
+// chain is lastvol (the last non-zero level, see gLastVol) and then knulli.conf
+// (which the launcher itself wrote at its last boot via setVolume - sync
+// adoption never touches it, so it survives a wedged session that zeroed
+// volume.ini; S27's shutdown write-back never runs, rc0.d/rc6.d are empty).
+static int readSavedVolume() {
+    std::string get = "'" + volumeSettingsGet() + "' audio.volume 2>/dev/null";
+    FILE* p = popen(get.c_str(), "r");
+    if (!p) return 0;
+    int v = 0;
+    if (std::fscanf(p, "%d", &v) != 1) v = 0;
+    pclose(p);
+    return (v >= 0 && v <= 100) ? v : 0;
+}
+
 static void initVolume(AppConfig& cfg) {
     auto ini = parseIni(volumePath(cfg));
     auto it = ini.find("settings");
@@ -1117,20 +1227,267 @@ static void initVolume(AppConfig& cfg) {
             std::string v = lower(trim(it->second.at("mute")));
             cfg.volumeMuted = (v == "1" || v == "true" || v == "yes" || v == "on");
         }
+        if (it->second.count("lastvol"))
+            gLastVol = clampi(std::atoi(trim(it->second.at("lastvol")).c_str()), 0, 100);
+        if (cfg.volume == 0) {
+            if (gLastVol > 0) cfg.volume = gLastVol;
+            else cfg.volume = readSavedVolume();
+        }
     }
     setVolume(cfg, cfg.volume, cfg.volumeMuted);
 }
 
+// =================================================================== music
+// Background music: the knulli track collection (/usr/share/knulli/music)
+// played through SDL2_mixer. The player lives here, next to the volume and
+// brightness levels: the SOUND card holds the MUSIC toggle, the main loop
+// keeps cfg in step with it, and volume.ini remembers the choice across
+// sessions the same way it does volume/mute. While a game runs the launcher
+// blocks in launchGame(), so the music is halted around it - the emulator
+// owns the audio then.
+static MusicPlayer gMusic;
+
+static void setMusicEnabled(AppConfig& cfg, bool on) {
+    gMusicOn = on ? 1 : 0;
+    cfg.musicEnabled = on ? 1 : 0;
+    writeVolumeFile(cfg);
+    gMusic.setEnabled(on);
+    if (audioTrace())
+        std::fprintf(stderr, "music: %s\n", on ? "on" : "off");
+}
+
+// The boot music gate. Knulli's wireplumber config resets the sink volume
+// late in boot - that is why S31emulationstation re-applies the saved volume
+// after ES is ready - so with ES off the sink can still sit at its default
+// (top) when the launcher starts: music at full blast, then a drop when the
+// real value lands. The gate holds the first track until the sink reads the
+// saved audio.volume AND keeps reading it for a moment (3 reads = 1.5 s),
+// i.e. until the level is known to stay; on success it re-applies the saved
+// level once more so the track starts on a freshly-set sink. It runs as one
+// background job (pactl calls must not stall the frame loop) writing its
+// verdict to a per-run file the frame loop polls; on timeout the launcher
+// simply stays silent - never a failed start.
+struct MusicGate {
+    int state = 0;          // 0 = off, 1 = waiting, 2 = done
+    pid_t pid = -1;
+    std::string file;
+    double acc = 0.0;       // throttle for the result poll
+};
+static MusicGate gGate;
+static bool gMusicGateWanted = false;
+
+static void startMusicGate() {
+    std::string file = "/tmp/launcher_music_gate_" + std::to_string((long)getpid()) + ".txt";
+    unlink(file.c_str());
+    std::string tool = "'" + volumeTool() + "'";
+    std::string settingsGet = "'" + volumeSettingsGet() + "'";
+    std::string cmd =
+        "i=0; stable=0; "
+        "while [ $i -lt 60 ]; do "
+        "saved=$(" + settingsGet + " audio.volume 2>/dev/null); "
+        "case \"$saved\" in ''|*[!0-9]*) saved=80 ;; esac; "
+        // A reading taken while pipewire's auto_null fallback is the default
+        // sink says nothing about the speaker - but only block when a real
+        // sink exists beside it (the boot transition, where the fallback is
+        // still default before the speaker node takes over). A machine whose
+        // ONLY sink is auto_null (headless dev box) accepts its readings, and
+        // without pactl at all only the volume comparison runs.
+        "ready=1; "
+        "if command -v pactl >/dev/null 2>&1; then "
+        "ds=$(pactl info 2>/dev/null | sed -n 's/^Default Sink: //p'); "
+        "case \"$ds\" in auto_null*) "
+        "real=$(pactl list short sinks 2>/dev/null | grep -v auto_null | head -1); "
+        "[ -n \"$real\" ] && ready=0 ;; esac; "
+        "fi; "
+        "cur=$(" + tool + " getSystemVolume 2>/dev/null); "
+        "if [ \"$ready\" = 1 ] && [ \"$cur\" = \"$saved\" ]; then stable=$((stable+1)); "
+        "if [ $stable -ge 3 ]; then " + tool + " setSystemVolume \"$saved\" >/dev/null 2>&1; "
+        "echo start > '" + file + "'; exit 0; fi; "
+        "else stable=0; fi; "
+        "i=$((i+1)); sleep 0.5; "
+        "done; echo timeout > '" + file + "'";
+    pid_t pid = fork();
+    if (pid < 0) {                       // fork failed: behave as before
+        gMusic.setEnabled(true);
+        return;
+    }
+    if (pid == 0) {
+        int null = open("/dev/null", O_WRONLY);
+        if (null >= 0) { dup2(null, 1); dup2(null, 2); }
+        execl("/bin/sh", "sh", "-c", cmd.c_str(), (char*)nullptr);
+        _exit(127);
+    }
+    gGate.state = 1;
+    gGate.pid = pid;
+    gGate.file = file;
+    if (audioTrace())
+        std::fprintf(stderr, "music: held until the sink volume settles\n");
+}
+
+// Blast guard. The music-start snap (boots G and I, 2026-12-11: the sink
+// jumped 0% -> 100% the moment the first track opened over a 0-level sink)
+// is not fully understood yet, so after the gate settles and playback
+// starts, the sink is watched for 8 s: a jump of more than 10% away from the
+// level the launcher intends gets that level re-applied once. One-shot by
+// design - a held VOL+ key also moves more than 10% between polls, and the
+// guard fires once and gets out of the way rather than fight the user.
+static pid_t gGuardPid = -1;
+static void startBlastGuard() {
+    if (!volumeToolAvailable()) return;
+    int target = gVolume.load();
+    std::string tool = "'" + volumeTool() + "'";
+    std::string t = std::to_string(target);
+    std::string cmd =
+        "i=0; "
+        "while [ $i -lt 16 ]; do "
+        "cur=$(" + tool + " getSystemVolume 2>/dev/null); "
+        "case \"$cur\" in ''|*[!0-9]*) ;; *) "
+        "d=$(( cur > " + t + " ? cur - " + t + " : " + t + " - cur )); "
+        "if [ $d -gt 10 ]; then "
+        "echo \"music: blast guard: sink at $cur%, re-applying " + t + "%\" >&2; "
+        + tool + " setSystemVolume " + t + " >/dev/null 2>&1; exit 0; fi ;; esac; "
+        "i=$((i+1)); sleep 0.5; "
+        "done";
+    pid_t pid = fork();
+    if (pid < 0) return;
+    if (pid == 0) {
+        execl("/bin/sh", "sh", "-c", cmd.c_str(), (char*)nullptr);
+        _exit(127);
+    }
+    gGuardPid = pid;
+    if (audioTrace())
+        std::fprintf(stderr, "music: blast guard armed for %d%% (8 s)\n", target);
+}
+
+// Called every frame while the gate waits: reads the job's verdict file every
+// ~0.25 s. "start" begins the first track (unless the user switched MUSIC off
+// in the meantime), "timeout" keeps the silence; a job that vanishes without
+// a verdict ends the wait too.
+static void pollMusicGate(double dt) {
+    if (gGate.state != 1) return;
+    gGate.acc += dt;
+    if (gGate.acc < 0.25) return;
+    gGate.acc = 0.0;
+    std::ifstream f(gGate.file);
+    std::string s;
+    f >> s;
+    if (s == "start") {
+        gGate.state = 2;
+        if (gMusicOn.load()) {
+            gMusic.setEnabled(true);
+            startBlastGuard();   // watch the sink for the music-start snap
+        }
+        if (audioTrace())
+            std::fprintf(stderr, "music: volume settled (%s), %s\n", s.c_str(),
+                         gMusicOn.load() ? "starting playback" : "music was switched off");
+        return;
+    }
+    if (s == "timeout") {
+        gGate.state = 2;
+        // Safety net. The sink never settled - on a wedged boot it reads a
+        // frozen 0% and ignores every set, so the saved level never shows up.
+        // The sink only wakes when a STREAM opens it, and no stream was ever
+        // opened while the gate held the music - a deadlock. Start the music
+        // anyway: its stream wakes the sink and the pending level (kept sane
+        // by the lastvol memory) lands when it wakes; the blast guard catches
+        // any snap. Staying silent here is a dead menu on every wedged boot.
+        if (gMusicOn.load()) {
+            gMusic.setEnabled(true);
+            startBlastGuard();
+        }
+        if (audioTrace())
+            std::fprintf(stderr, "music: sink never settled, starting anyway (the stream wakes it)\n");
+        return;
+    }
+    int st = 0;
+    bool gone = (gGate.pid > 0 && waitpid(gGate.pid, &st, WNOHANG) == gGate.pid);
+    if (gone) gGate.pid = -1;
+    if (gone && s.empty()) {
+        gGate.state = 2;
+        if (audioTrace())
+            std::fprintf(stderr, "music: volume gate ended without a result\n");
+    }
+}
+
+// config.ini seeds the toggle, volume.ini from an earlier session wins. The
+// player opens its audio device lazily: no device or no tracks simply means
+// no music, never a failed start. On knulli boards the first track is held
+// back by the gate (above) so it never starts over a settling volume; the
+// gate is started once the volume init has run, see the main sequence.
+static void initMusic(AppConfig& cfg) {
+    auto ini = parseIni(volumePath(cfg));
+    auto it = ini.find("settings");
+    if (it != ini.end() && it->second.count("music")) {
+        std::string v = lower(trim(it->second.at("music")));
+        cfg.musicEnabled = (v == "0" || v == "false" || v == "no" || v == "off") ? 0 : 1;
+    }
+    gMusicOn = cfg.musicEnabled;
+    if (cfg.musicEnabled && volumeToolAvailable()) {
+        gMusicGateWanted = true;
+    } else {
+        gMusic.setEnabled(cfg.musicEnabled != 0);
+    }
+}
+
 // =================================================================== display
 //
-// The panel's backlight is a PWM on the gl5201 driver, reachable through sysfs as
-// /sys/class/backlight/gl5201_pwm_backlight/brightness (0..max_brightness, 160 on
-// this board; the kernel clamps whatever is written). sysfs always comes back at
-// the stock 150 after a reboot, so the launcher keeps its own level in
-// brightness.ini next to volume.ini and re-applies it every time it starts. The
-// dial is a percentage of the PWM range and stops at 15% (24 counts), below which
-// the backlight flickers.
+// The panel's backlight is a PWM the kernel exposes through sysfs
+// (/sys/class/backlight/<dev>/brightness; gl5201_pwm_backlight, 0..160 counts,
+// on the Brick). sysfs always comes back at the stock level after a reboot, so
+// the launcher keeps its own level in brightness.ini next to volume.ini and
+// re-applies it every time it starts. The dial is a percentage of the PWM range
+// and stops at 15% (24 counts), below which the backlight flickers.
+//
+// The hardware write itself goes through /usr/bin/knulli-brightness when the
+// tool is there - the same flock-serialised entry point the rest of the system
+// (ES hotkeys, knulli-overlay, the power scripts) uses, with board-generic
+// backlight discovery, the 1%-floor handling and the adaptive RGB-led update.
+// Without the tool (dev machines, boards outside knulli) the launcher falls
+// back to writing the gl5201 node directly.
 static const int kBacklightFloorRaw = 24;      // counts the panel will tolerate
+
+// knulli's brightness tool; LAUNCHER_BRI_TOOL overrides the path (testing on
+// machines without the knulli stack).
+static std::string brightnessTool() {
+    const char* e = getenv("LAUNCHER_BRI_TOOL");
+    return (e && *e) ? std::string(e) : std::string("/usr/bin/knulli-brightness");
+}
+
+static bool brightnessToolAvailable() {
+    return access(brightnessTool().c_str(), X_OK) == 0;
+}
+
+// One tracked job at a time: a set, then the get that follows it to sync the
+// displayed level with what the panel actually took. A press that lands while
+// the slot is busy waits in gBriPending and goes out when the job is reaped -
+// the latest intent wins.
+struct BrightnessJob {
+    pid_t pid = -1;
+    std::string file;
+    int kind = 0;          // 1 = set <percent>, 2 = get
+};
+static BrightnessJob gBriJob;
+static int gBriPending = -1;
+
+static void brightnessFork(const char* arg, int kind) {
+    std::string file = std::string("/tmp/launcher_brightness_") +
+                       (kind == 1 ? "set" : "get") + ".txt";
+    pid_t pid = fork();
+    if (pid < 0) return;
+    if (pid == 0) {
+        int fd = open(file.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd >= 0) dup2(fd, 1);
+        int null = open("/dev/null", O_WRONLY);
+        if (null >= 0) dup2(null, 2);
+        const std::string tool = brightnessTool();
+        if (arg) execl(tool.c_str(), "knulli-brightness", arg, (char*)nullptr);
+        else     execl(tool.c_str(), "knulli-brightness", (char*)nullptr);
+        _exit(127);
+    }
+    gBriJob.pid = pid;
+    gBriJob.file = file;
+    gBriJob.kind = kind;
+}
 
 static std::string backlightPath() {
     return "/sys/class/backlight/gl5201_pwm_backlight/brightness";
@@ -1147,7 +1504,9 @@ static int backlightMax() {
     return max;
 }
 
-// percent -> PWM counts, clamped to the range the panel is happy with.
+// percent -> PWM counts, clamped to the range the panel is happy with. Only
+// the direct-sysfs fallback uses this; knulli-brightness does its own
+// percentage conversion.
 static int backlightRaw(int percent) {
     int max = backlightMax();
     percent = clampi(percent, kBrightnessFloor, 100);
@@ -1173,27 +1532,89 @@ static void writeBrightnessFile(const AppConfig& cfg) {
     if (rename(tmp.c_str(), path.c_str()) != 0) remove(tmp.c_str());
 }
 
-// Writes the level to the panel and remembers it. Returns false when the
-// backlight node is not there (a board without a PWM backlight).
+// Writes the level to the panel and remembers it. With knulli-brightness the
+// tool does the write (async job; a get follows to sync the level back), the
+// direct sysfs write is the fallback when the tool is missing. Returns false
+// when neither path could touch the hardware (a board with no PWM backlight).
 static bool setBrightness(AppConfig& cfg, int percent) {
     percent = clampi(percent, kBrightnessFloor, 100);
+    cfg.lcdBrightness = percent;
+    writeBrightnessFile(cfg);
+    if (brightnessToolAvailable()) {
+        if (gBriJob.pid > 0) gBriPending = percent;   // latest intent wins
+        else brightnessFork(std::to_string(percent).c_str(), 1);
+        if (getenv("LAUNCHER_DEBUG"))
+            std::fprintf(stderr, "brightness: %d%% via knulli-brightness\n", percent);
+        return true;
+    }
     int raw = backlightRaw(percent);
     std::ofstream f(backlightPath());
     if (!f) {
         if (getenv("LAUNCHER_DEBUG"))
             std::fprintf(stderr, "brightness: %s not writable\n", backlightPath().c_str());
-        cfg.lcdBrightness = percent;
-        writeBrightnessFile(cfg);
         return false;
     }
     f << raw << "\n";
     f.flush();
     if (!f.good()) return false;
-    cfg.lcdBrightness = percent;
-    writeBrightnessFile(cfg);
     if (getenv("LAUNCHER_DEBUG"))
-        std::fprintf(stderr, "brightness: %d%% (raw %d/%d)\n", percent, raw, backlightMax());
+        std::fprintf(stderr, "brightness: %d%% (raw %d/%d, direct sysfs)\n",
+                     percent, raw, backlightMax());
     return true;
+}
+
+// Reaps the brightness job. Called every frame: the set is a quick write the
+// tool serialises with the rest of the system, the get that follows it lets
+// cfg and the card show what the panel actually took (the script rounds to its
+// own PWM grid, which can differ by a percent from what was asked).
+static void refreshBrightnessJob(AppConfig& cfg, Menu& menu) {
+    if (gBriJob.pid > 0) {
+        int st = 0;
+        if (waitpid(gBriJob.pid, &st, WNOHANG) != gBriJob.pid) return;
+        int kind = gBriJob.kind;
+        gBriJob.pid = -1;
+
+        if (kind == 1) {
+            brightnessFork(nullptr, 2);              // ask what stuck
+        } else {
+            std::ifstream f(gBriJob.file);
+            std::string s;
+            f >> s;
+            s = trim(s);
+            bool numeric = !s.empty();
+            for (char c : s)
+                if (c < '0' || c > '9') numeric = false;
+            if (numeric) {
+                int pct = atoi(s.c_str());
+                if (pct >= 0 && pct <= 100 && pct != cfg.lcdBrightness) {
+                    cfg.lcdBrightness = pct;
+                    writeBrightnessFile(cfg);
+                    menu.setBrightness(pct);
+                    if (getenv("LAUNCHER_DEBUG"))
+                        std::fprintf(stderr, "brightness: panel reports %d%%\n", pct);
+                }
+            }
+        }
+    }
+    if (gBriPending >= 0) {
+        int p = gBriPending;
+        gBriPending = -1;
+        if (brightnessToolAvailable()) brightnessFork(std::to_string(p).c_str(), 1);
+    }
+}
+
+// Reaps the volume job (same one-at-a-time model as brightness); the intent
+// that landed while the slot was busy goes out next. Called every frame.
+static void refreshVolumeJob() {
+    if (gVolJob.pid <= 0) return;
+    int st = 0;
+    if (waitpid(gVolJob.pid, &st, WNOHANG) != gVolJob.pid) return;
+    gVolJob.pid = -1;
+    if (!gVolPending.empty()) {
+        std::string c = gVolPending;
+        gVolPending.clear();
+        volumeFork(c);
+    }
 }
 
 // config.ini seeds the level, brightness.ini from an earlier session wins.
@@ -3308,6 +3729,204 @@ static void drawLevelPanel(UI& ui, const AppConfig& cfg, AppState& st, int W, in
     if (tw > room) cap = std::max(8, (int)((double)cap * room / (double)tw));
     int ty = y + (int)(phI * kTextBottom + 0.5) - ui.textH(cap, Face::DISPLAY);
     ui.text(x + pwI / 2, ty, text, cap, ink, Face::DISPLAY, Align::CENTER);
+}
+
+// =================================================================== system level sync
+// The hardware volume/brightness keys (triggerhappy -> /usr/bin/volume-button)
+// move the sink and the backlight directly, behind the launcher's back -
+// knulli-overlay, which the ES-era setups use for the on-screen readout, is a
+// state-file writer with nothing drawing it on this image. The launcher mirrors
+// the system the other way round: a small poller forks one reader every ~0.5 s
+// and the frame loop adopts any level that moved outside the launcher - into
+// cfg, the ini files, the open card and the level panel - so the menu always
+// shows what the hardware shows. The sink and the backlight stay the truth;
+// the menu follows.
+//
+// A reading is skipped, never adopted, while the launcher's own apply job for
+// that channel is still in flight: a mid-apply reading says nothing, and the
+// cfg comparison below would adopt the stale value back over the fresh one.
+// While the music gate waits, the volume channel is no longer blind but
+// selective: key-sized moves are adopted (through setVolume, so knulli.conf -
+// the gate's saved value - retargets onto the user's level), bigger jumps are
+// skipped as boot-settle artifacts (auto_null window, the zeroing gremlin).
+// Brightness has no boot-settle race, so that channel runs from the first
+// frame. A brightness reading below the dial's floor is ignored rather than
+// adopted: the card cannot show below it, and copying it into cfg would make
+// the frame loop's card copy-back push the floor back onto the panel, fighting
+// the hardware key. knulli.conf's audio.volume is left to S27's shutdown
+// write-back for hardware moves - the same thing ES-era knulli does.
+struct LevelSync {
+    pid_t pid = -1;
+    std::string file;
+    double acc = 0.0;        // seconds until the next poll may start
+    bool volOn = false;      // knulli-audio present
+    bool briOn = false;      // knulli-brightness present
+};
+static LevelSync gSync;
+
+static void levelSyncArm() {
+    gSync.volOn = volumeToolAvailable();
+    gSync.briOn = brightnessToolAvailable();
+    gSync.file = "/tmp/launcher_levels_" + std::to_string((long)getpid()) + ".txt";
+}
+
+// One fork per poll, both channels in a single reader. The default sink is
+// checked for the auto_null fallback with the music gate's leniency (a machine
+// whose ONLY sink is auto_null accepts its readings); the level comes from
+// knulli-audio itself so the number matches what the menu pushes, and the
+// sink's mute flag rides along. Channels that are off or unreadable come back
+// as "-" and are ignored by the caller.
+static void levelSyncFork(bool volPoll, bool briPoll) {
+    std::string tool = "'" + volumeTool() + "'";
+    std::string briTool = "'" + brightnessTool() + "'";
+    std::string cmd =
+        "vol=-; mute=-; bri=-; "
+        "if [ " + std::to_string(volPoll ? 1 : 0) + " = 1 ]; then "
+        "ds=$(pactl info 2>/dev/null | sed -n 's/^Default Sink: //p'); "
+        "ok=1; "
+        "case \"$ds\" in auto_null*) "
+        "real=$(pactl list short sinks 2>/dev/null | grep -v auto_null | head -1); "
+        "[ -n \"$real\" ] && ok=0 ;; "
+        "esac; "
+        "if [ $ok = 1 ]; then "
+        "v=$(" + tool + " getSystemVolume 2>/dev/null); "
+        "case \"$v\" in ''|*[!0-9]*) ok=0 ;; *) vol=$v ;; esac; "
+        "fi; "
+        "if [ $ok = 1 ]; then "
+        "m=$(pactl get-sink-mute @DEFAULT_SINK@ 2>/dev/null | sed -n 's/^Mute: //p'); "
+        "case \"$m\" in yes) mute=1 ;; no) mute=0 ;; esac; "
+        "fi; "
+        "fi; "
+        "if [ " + std::to_string(briPoll ? 1 : 0) + " = 1 ]; then "
+        "b=$(" + briTool + " 2>/dev/null); "
+        "case \"$b\" in ''|*[!0-9]*) ;; *) bri=$b ;; esac; "
+        "fi; "
+        "printf 'vol %s %s\\nbri %s\\n' \"$vol\" \"$mute\" \"$bri\"";
+    std::string file = gSync.file;
+    pid_t pid = fork();
+    if (pid < 0) return;
+    if (pid == 0) {
+        int fd = open(file.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd >= 0) dup2(fd, 1);
+        int null = open("/dev/null", O_WRONLY);
+        if (null >= 0) dup2(null, 2);
+        execl("/bin/sh", "sh", "-c", cmd.c_str(), (char*)nullptr);
+        _exit(127);
+    }
+    gSync.pid = pid;
+}
+
+// Called every frame: reaps a finished poll and adopts whatever moved outside
+// the launcher, then starts the next one at most every 0.5 s. Nothing here
+// pushes back to the system - setVolume()/setBrightness() would re-apply the
+// value the system just reported and trip the panel again.
+static void updateLevelSync(double dt, AppConfig& cfg, AppState& st) {
+    if (gGuardPid > 0 && waitpid(gGuardPid, nullptr, WNOHANG) == gGuardPid)
+        gGuardPid = -1;
+    if (!gSync.volOn && !gSync.briOn) return;
+
+    if (gSync.pid > 0) {
+        int status = 0;
+        if (waitpid(gSync.pid, &status, WNOHANG) == gSync.pid) {
+            gSync.pid = -1;
+            std::ifstream f(gSync.file);
+            std::string line;
+            int vol = -1, mute = -1, bri = -1;
+            // "-" marks an unknown/skipped reading; a failed int extraction
+            // would zero the value instead (C++11), so the fields are read as
+            // strings and validated - same as the brightness get-back sync.
+            auto pct = [](const std::string& s) -> int {
+                if (s.empty()) return -1;
+                for (char c : s)
+                    if (c < '0' || c > '9') return -1;
+                int v = atoi(s.c_str());
+                return (v >= 0 && v <= 100) ? v : -1;
+            };
+            while (std::getline(f, line)) {
+                std::istringstream is(line);
+                std::string key;
+                if (!(is >> key)) continue;
+                if (key == "vol") {
+                    std::string sv, sm;
+                    is >> sv;
+                    is >> sm;
+                    vol = pct(sv);
+                    mute = (sm == "0") ? 0 : ((sm == "1") ? 1 : -1);
+                } else if (key == "bri") {
+                    std::string sb;
+                    is >> sb;
+                    bri = pct(sb);
+                }
+            }
+            unlink(gSync.file.c_str());
+
+            // Volume: gVolume/gVolumeMuted lead, because writeVolumeFile reads
+            // them rather than cfg, and the menu card must follow cfg in the
+            // same step - the frame loop copies the card back into cfg, and a
+            // cfg-only adoption would see the stale card and push it onto the
+            // sink, undoing the hardware move.
+            //
+            // While the music gate waits the channel is no longer blind but
+            // selective: key-sized moves (|delta| <= 10) are adopted through
+            // setVolume, which writes knulli.conf - the gate re-reads it every
+            // 0.5 s, so it retargets onto the user's level instead of holding
+            // the first track for a sink value they just moved away from (boot
+            // E: keys invisible for up to 30 s). Bigger jumps are the boot-
+            // settle artifacts the suppression existed for (auto_null window,
+            // the zeroing gremlin) - skipped, not shown.
+            if (vol >= 0 && (vol != cfg.volume ||
+                             (mute >= 0 && (mute == 1) != cfg.volumeMuted))) {
+                bool gateWindow = (gGate.state == 1);
+                int dvol = vol - gVolume.load();
+                if (dvol < 0) dvol = -dvol;
+                if (gateWindow && dvol > 10) {
+                    if (audioTrace())
+                        std::fprintf(stderr, "sync: gate window, skipped jump to %d%%\n", vol);
+                } else if (gateWindow) {
+                    bool nm = (mute >= 0) ? (mute == 1) : cfg.volumeMuted;
+                    setVolume(cfg, vol, nm);
+                    st.menu.setSoundSettings(cfg.volume, cfg.volumeMuted);
+                    showLevelPanel(st, cfg, 1, cfg.volume, cfg.volumeMuted);
+                    if (audioTrace())
+                        std::fprintf(stderr, "sync: system volume %d%%%s (gate retarget)\n",
+                                     vol, mute == 1 ? " muted" : "");
+                } else {
+                    if (mute >= 0) {
+                        gVolumeMuted = (mute == 1);
+                        cfg.volumeMuted = (mute == 1);
+                    }
+                    gVolume = vol;
+                    cfg.volume = vol;
+                    if (vol > 0) gLastVol = vol;
+                    writeVolumeFile(cfg);
+                    st.menu.setSoundSettings(cfg.volume, cfg.volumeMuted);
+                    showLevelPanel(st, cfg, 1, cfg.volume, cfg.volumeMuted);
+                    if (audioTrace())
+                        std::fprintf(stderr, "sync: system volume %d%%%s\n", vol,
+                                     mute == 1 ? " muted" : "");
+                }
+            }
+            // Brightness: the panel already holds the level - adopt it into
+            // cfg, brightness.ini and the card. Readings below the dial's
+            // floor are ignored (see the block comment above).
+            if (bri >= kBrightnessFloor && bri != cfg.lcdBrightness) {
+                cfg.lcdBrightness = bri;
+                writeBrightnessFile(cfg);
+                st.menu.setBrightness(bri);
+                showLevelPanel(st, cfg, 2, bri, false);
+                if (audioTrace())
+                    std::fprintf(stderr, "sync: system brightness %d%%\n", bri);
+            }
+        }
+    }
+
+    gSync.acc += dt;
+    if (gSync.acc < 0.5 || gSync.pid > 0) return;
+    bool volPoll = gSync.volOn && gVolJob.pid <= 0 && gVolPending.empty();
+    bool briPoll = gSync.briOn && gBriJob.pid <= 0 && gBriPending < 0;
+    if (!volPoll && !briPoll) return;     // both channels busy; retry next frame
+    gSync.acc = 0.0;
+    levelSyncFork(volPoll, briPoll);
 }
 
 // Name of the layout currently in use. Shown in the header and in the debug
@@ -6551,12 +7170,28 @@ int main(int argc, char** argv) {
     applyScale(cliTitle, cfg.titleScale);
     applyScale(cliChrome, cfg.chromeScale);
     applyScale(cliMenu, cfg.menuScale);
+    // Background music: config.ini seeds the toggle, volume.ini remembers the
+    // last choice. Loaded BEFORE initVolume: initVolume mirrors the mixer state
+    // into volume.ini, and that file now carries the music key too - the toggle
+    // has to be in gMusicOn first or the write would reset it to the default.
+    // The player opens its audio device lazily, so a machine without one (or
+    // without the knulli tracks) simply runs without music.
+    initMusic(cfg);
     // Mixer: config.ini seeds the level, volume.ini from an earlier session wins,
     // --volume overrides for this run.
     initVolume(cfg);
     if (cliVolume >= 0) setVolume(cfg, cliVolume, cfg.volumeMuted);
     initBrightness(cfg);
     if (cliBrightness >= 0) setBrightness(cfg, cliBrightness);
+    // System level sync: start watching the sink and the backlight from the
+    // first frames, so the hardware volume/brightness keys show up in the menu
+    // (value and level panel). While the music gate waits, key-sized volume
+    // moves are still adopted - they retarget the gate onto the user's level
+    // (updateLevelSync handles the window).
+    levelSyncArm();
+    // Music gate: started only now, so the volume init above has already put
+    // the saved level on the sink when the gate starts watching it.
+    if (gMusicGateWanted) startMusicGate();
     cfg.systems = loadSystemConfig(baseDir + "config.ini", cfg.defaultCoverDir, cfg.defaultArtOrder);
     loadCoreOverrides(cfg, cfg.systems);
     if (!cliCore.empty()) {
@@ -6655,6 +7290,7 @@ int main(int argc, char** argv) {
         SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
     if (!win) {
         std::fprintf(stderr, "window failed: %s\n", SDL_GetError());
+        gMusic.shutdown();
         SDL_Quit();
         return 1;
     }
@@ -6665,6 +7301,7 @@ int main(int argc, char** argv) {
     if (!ren) {
         std::fprintf(stderr, "renderer failed: %s\n", SDL_GetError());
         SDL_DestroyWindow(win);
+        gMusic.shutdown();
         SDL_Quit();
         return 1;
     }
@@ -6747,6 +7384,7 @@ int main(int argc, char** argv) {
                                 cfg.showHints, cfg.statusVisible, cfg.highlightColor,
                                 cfg.showDescriptions, cfg.stripLabelsSelectedOnly);
     appState.menu.setSoundSettings(cfg.volume, cfg.volumeMuted);
+    appState.menu.setMusicEnabled(cfg.musicEnabled != 0);
     appState.menu.setBrightness(cfg.lcdBrightness);
     appState.view.setScale(cfg.menuScale);
     appState.view.setHighlightColor(cfg.highlightColor);
@@ -7025,6 +7663,17 @@ int main(int argc, char** argv) {
             setVolume(cfg, appState.menu.soundVolume(), appState.menu.soundMuted());
             showLevelPanel(appState, cfg, 1, cfg.volume, cfg.volumeMuted);
         }
+        // The MUSIC row of the SOUND card toggles the background music; the
+        // player follows cfg, and volume.ini remembers the choice.
+        if (cfg.musicEnabled != (appState.menu.musicEnabled() ? 1 : 0))
+            setMusicEnabled(cfg, appState.menu.musicEnabled());
+        // Background music: start the first track, and the next one when the
+        // current track has ended.
+        gMusic.update();
+        pollMusicGate(dt);
+        // Follow the hardware volume/brightness keys: adopt sink and backlight
+        // levels that moved outside the launcher into the menu.
+        updateLevelSync(dt, cfg, appState);
         // The Brightness card holds the live backlight level; setBrightness clamps it
         // to the range the panel tolerates, so put the card back in step with what
         // the panel actually got.
@@ -7033,6 +7682,10 @@ int main(int argc, char** argv) {
             appState.menu.setBrightness(cfg.lcdBrightness);
             showLevelPanel(appState, cfg, 2, cfg.lcdBrightness, false);
         }
+        // Reap the brightness tool's jobs: a set is followed by a get, so the
+        // card settles on the level the panel really took.
+        refreshBrightnessJob(cfg, appState.menu);
+        refreshVolumeJob();
         appState.view.setHighlightColor(cfg.highlightColor);
         // View panel (Select): the d-pad walks the rows, A changes the view type,
         // < / > change the number of elements, B closes it. Every change is applied
@@ -7121,7 +7774,12 @@ int main(int argc, char** argv) {
             // by the resident ngmenu daemon, which stays up for the whole game -
             // the launcher cannot, because with [launch] exec = 1 RetroArch
             // replaces this process.
+            // The pad belongs to the emulator while it runs, and so does the
+            // audio: halt the background music before the fork so it cannot play
+            // over the game, and pick it up again when the emulator exits.
+            gMusic.halt();
             int code = launchGame(cfg.launch, gi, padInfo(pad));
+            gMusic.resume();
             double secs = (double)(SDL_GetPerformanceCounter() - tLaunch) / freq;
             std::printf("launch %s/%s -> %d (%.2f s)\n", gi.system.c_str(), gi.name.c_str(), code, secs);
             appState.lastLaunchCode = code;
@@ -7177,6 +7835,7 @@ int main(int argc, char** argv) {
     ui.shutdown();
     appState.backgrounds.dispose();
     pad.close();
+    gMusic.shutdown();
     SDL_DestroyRenderer(ren);
     SDL_DestroyWindow(win);
     SDL_Quit();
