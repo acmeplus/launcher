@@ -27,6 +27,7 @@
 #include "menu.h"
 #include "view.h"
 #include "music.h"
+#include "api.h"
 
 // ================================================================== config
 
@@ -102,6 +103,14 @@ struct AppConfig {
     int statusWifi = -1;        // 1 = connected, 0 = disconnected
     int statusBt = -1;          // forced Bluetooth state: 1 = on, 0 = off
     std::string wifiInterface;  // interface to report in the debug trace
+    // Control API ([api] section, --api* command line): a small HTTP server
+    // the launcher runs so scripts and test harnesses can drive everything
+    // the UI exposes. It binds to the loopback by default - only processes
+    // on the device itself can reach it; binding elsewhere (--api-bind
+    // 0.0.0.0) is a deliberate choice and has no authentication.
+    bool apiEnabled = true;
+    int apiPort = 8080;
+    std::string apiBind = "127.0.0.1";
     bool showHints = true;      // controller hint bar at the bottom of every view
     // config.ini [settings] hintShade / hintShadeAlpha: the hint bar sits on a
     // borderless band whose alpha ramps down to the bottom of the screen, so the
@@ -563,6 +572,24 @@ static void parseSettings(const std::string& baseDir, AppConfig& cfg) {
             if (found != s.end()) cfg.statusBt = clampi(std::atoi(found->second.c_str()), -1, 1);
             found = s.find("wifi_interface");
             if (found != s.end()) cfg.wifiInterface = trim(found->second);
+        }
+        // [api]: the built-in control API (see src/api.h). Loopback by
+        // default; the command line --api* options win over everything here.
+        auto apiIt = ini.find("api");
+        if (apiIt != ini.end()) {
+            const auto& a = apiIt->second;
+            auto found = a.find("enabled");
+            if (found != a.end()) {
+                std::string v = lower(trim(found->second));
+                cfg.apiEnabled = !(v == "0" || v == "false" || v == "no" || v == "off");
+            }
+            found = a.find("port");
+            if (found != a.end()) cfg.apiPort = clampi(std::atoi(found->second.c_str()), 0, 65535);
+            found = a.find("bind");
+            if (found != a.end()) {
+                std::string v = trim(found->second);
+                if (!v.empty()) cfg.apiBind = v;
+            }
         }
         // [launch]: how a game is started. emulatorlauncher is the knulli
         // configgen front end (the same one ES uses); the daemon it hands the
@@ -7350,6 +7377,9 @@ int main(int argc, char** argv) {
     int snapshotFrame = 60;  // --snapshot-frame N: capture at frame N (default 60)
     int autoNav = 0;  // --autonav N: inject N right-presses (headless nav testing)
     int autoNavV = 0; // --autonav-v N: inject N down-presses
+    int cliApiEnable = -1;        // --api / --no-api override [api] enabled
+    int cliApiPort = -1;          // --api-port N
+    std::string cliApiBind;       // --api-bind ADDR
     bool gridStart = false; // --grid: start the systems view in grid mode
     int gridToggles = 0;    // --toggle-grid N: inject N G-presses
     int autoPage = 0;       // --autopage N: inject N R1/L1 presses (negative = page left)
@@ -7432,8 +7462,12 @@ int main(int argc, char** argv) {
         if (std::string(argv[i]) == "--art") { cliArt = argv[i + 1]; continue; }
         if (std::string(argv[i]) == "--background") { cliBg = argv[i + 1]; continue; }
         if (std::string(argv[i]) == "--core") { cliCore = argv[i + 1]; continue; }
+        if (std::string(argv[i]) == "--api") { cliApiEnable = 1; continue; }
+        if (std::string(argv[i]) == "--no-api") { cliApiEnable = 0; continue; }
         if (i + 1 >= argc) continue;
-        if (std::string(argv[i]) == "--strip-labels") cliStripLabels = lower(trim(argv[i + 1]));
+        if (std::string(argv[i]) == "--api-port") cliApiPort = std::atoi(argv[i + 1]);
+        else if (std::string(argv[i]) == "--api-bind") cliApiBind = argv[i + 1];
+        else if (std::string(argv[i]) == "--strip-labels") cliStripLabels = lower(trim(argv[i + 1]));
         else if (std::string(argv[i]) == "--base") baseArg = argv[i + 1];
         else if (std::string(argv[i]) == "--snapshot") snapshotPath = argv[i + 1];
         else if (std::string(argv[i]) == "--autonav") autoNav = std::atoi(argv[i + 1]);
@@ -7512,6 +7546,10 @@ int main(int argc, char** argv) {
     if (noStatus) cfg.statusVisible = false;
     if (noHints) cfg.showHints = false;
     if (noDescriptions) cfg.showDescriptions = false;
+    // Command line wins over config.ini for the control API as well.
+    if (cliApiEnable >= 0) cfg.apiEnabled = cliApiEnable == 1;
+    if (cliApiPort >= 0) cfg.apiPort = clampi(cliApiPort, 0, 65535);
+    if (!cliApiBind.empty()) cfg.apiBind = cliApiBind;
     // Command line wins over config.ini for the strip label mode too.
     if (cliStripLabels == "selected" || cliStripLabels == "current" || cliStripLabels == "one")
         cfg.stripLabelsSelectedOnly = true;
@@ -7815,6 +7853,391 @@ int main(int argc, char** argv) {
         fcntl(STDIN_FILENO, F_SETFL, fcntl(STDIN_FILENO, F_GETFL, 0) | O_NONBLOCK);
     AppState::Mode prevMode = appState.mode;
 
+    // ---------------------------------------------------------- control API
+    // A small HTTP server (src/api.h) that exposes everything the UI can do,
+    // so tests and extensions can drive the launcher from scripts: state
+    // dumps, navigation, input injection, launching, sound, screenshots.
+    // The server is polled once per frame below; requests run here, on the
+    // main thread, with direct access to app state - at most one frame of
+    // latency. While a game runs (launchGame blocks) the API is unreachable
+    // by design: the launcher is not in charge then.
+    api::Server apiServer;
+    auto apiHandler = [&](const api::Request& req) -> api::Response {
+        const Uint64 apiT0 = SDL_GetPerformanceCounter();
+        api::Response res;
+        const std::string& p = req.path;
+        const bool isGet = (req.method == "GET" || req.method == "HEAD");
+        const bool isPost = (req.method == "POST");
+        auto logDone = [&]() {
+            if (getenv("LAUNCHER_DEBUG")) {
+                double ms = (double)(SDL_GetPerformanceCounter() - apiT0) / freq * 1000.0;
+                std::fprintf(stderr, "api: %s %s -> %d (%.1f ms)\n",
+                             req.method.c_str(), req.path.c_str(), res.status, ms);
+            }
+        };
+        auto fail = [&](int code, const std::string& msg) {
+            res.status = code;
+            res.body = "{\"error\":\"" + jsonEscape(msg) + "\"}";
+            logDone();
+        };
+        auto b2s = [](bool v) { return std::string(v ? "true" : "false"); };
+        auto f2 = [](float v) {
+            char b[16];
+            std::snprintf(b, sizeof(b), "%.2f", v);
+            return std::string(b);
+        };
+        auto jsonArr = [](const std::vector<std::string>& v) {
+            std::string s = "[";
+            for (size_t i = 0; i < v.size(); ++i) {
+                if (i) s += ",";
+                s += "\"" + jsonEscape(v[i]) + "\"";
+            }
+            s += "]";
+            return s;
+        };
+
+        if (p == "/api/ping" && isGet) {
+            double up = (double)(SDL_GetPerformanceCounter() - loopStart) / freq;
+            res.body = "{\"ok\":true,\"version\":\"launcher2\""
+                       ",\"frame\":" + std::to_string(frameCount)
+                       + ",\"uptime\":" + f2((float)up) + "}";
+        } else if (p == "/api/status" && isGet) {
+            const SystemStatus& stat = appState.status;
+            const Wifi& w = appState.menu.wifiState();
+            const Bluetooth& bt = appState.menu.btState();
+            int btConnected = 0;
+            for (const auto& d : bt.devices())
+                if (d.connected) ++btConnected;
+            const int romCount = (int)appState.roms.size();
+            const int idx = appState.idx;
+            const std::string curRom =
+                (idx >= 0 && idx < romCount) ? appState.roms[idx] : std::string();
+            const std::string curSys =
+                (appState.mode == AppState::Mode::RomList)
+                    ? appState.curSystem
+                    : ((appState.sysIdx >= 0 && appState.sysIdx < (int)appState.systems.size())
+                           ? appState.systems[appState.sysIdx]
+                           : std::string());
+            double up = (double)(SDL_GetPerformanceCounter() - loopStart) / freq;
+            res.body =
+                "{\"ok\":true"
+                ",\"frame\":" + std::to_string(frameCount)
+                + ",\"uptime\":" + f2((float)up)
+                + ",\"device\":\"" + jsonEscape(deviceModel()) + "\""
+                + ",\"display\":{\"width\":" + std::to_string(cfg.logicalW)
+                + ",\"height\":" + std::to_string(cfg.logicalH) + "}"
+                + ",\"scales\":{\"title\":" + f2(cfg.titleScale)
+                + ",\"chrome\":" + f2(cfg.chromeScale)
+                + ",\"menu\":" + f2(cfg.menuScale) + "}"
+                + ",\"mode\":\"" + (appState.mode == AppState::Mode::Systems ? "systems" : "romlist") + "\""
+                + ",\"system\":\"" + jsonEscape(curSys) + "\""
+                + ",\"systemIndex\":" + std::to_string(appState.sysIdx)
+                + ",\"systemCount\":" + std::to_string((int)appState.systems.size())
+                + ",\"romCount\":" + std::to_string(romCount)
+                + ",\"romIndex\":" + std::to_string(idx)
+                + ",\"rom\":\"" + jsonEscape(curRom) + "\""
+                + ",\"view\":{\"grid\":" + b2s(appState.gridView)
+                + ",\"coverflow\":" + b2s(appState.coverFlowView)
+                + ",\"horizontal\":" + b2s(appState.horizontalView)
+                + ",\"systemsGrid\":" + b2s(appState.systemsGrid) + "}"
+                + ",\"menu\":{\"visible\":" + b2s(appState.menu.isVisible())
+                + ",\"open\":" + b2s(appState.menu.isOpen())
+                + ",\"submenu\":" + b2s(appState.menu.submenuOpen())
+                + ",\"selection\":" + std::to_string(appState.menu.getSelection()) + "}"
+                + ",\"audio\":{\"volume\":" + std::to_string(cfg.volume)
+                + ",\"muted\":" + b2s(cfg.volumeMuted != 0)
+                + ",\"brightness\":" + std::to_string(cfg.lcdBrightness)
+                + ",\"musicEnabled\":" + std::to_string(cfg.musicEnabled)
+                + ",\"musicPlaying\":" + b2s(gMusic.playing())
+                + ",\"musicTracks\":" + std::to_string(gMusic.trackCount()) + "}"
+                + ",\"status\":{\"wifi\":" + b2s(stat.wifi)
+                + ",\"wifiInterface\":\"" + jsonEscape(stat.wifiName) + "\""
+                + ",\"wifiConnected\":" + b2s(w.connected())
+                + ",\"connectedSsid\":\"" + jsonEscape(w.connectedSsid()) + "\""
+                + ",\"configuredSsid\":\"" + jsonEscape(w.configuredSsid()) + "\""
+                + ",\"bt\":" + std::to_string(stat.bt)
+                + ",\"btEnabled\":" + b2s(bt.enabled())
+                + ",\"btDevices\":" + std::to_string((int)bt.devices().size())
+                + ",\"btConnected\":" + std::to_string(btConnected)
+                + ",\"battery\":" + std::to_string(stat.battery)
+                + ",\"charging\":" + b2s(stat.charging)
+                + ",\"clock\":\"" + jsonEscape(stat.clock) + "\"}"
+                + ",\"favorites\":" + std::to_string((int)appState.favs.size())
+                + ",\"api\":{\"port\":" + std::to_string(apiServer.port())
+                + ",\"bind\":\"" + jsonEscape(apiServer.bind()) + "\"}"
+                + "}";
+        } else if (p == "/api/systems" && isGet) {
+            res.body = "{\"systems\":" + jsonArr(appState.systems) + "}";
+        } else if (p == "/api/roms" && isGet) {
+            std::string sys = req.qp("system");
+            int offset = std::max(0, (int)std::strtol(req.qp("offset", "0").c_str(), nullptr, 10));
+            int limit = (int)std::strtol(req.qp("limit", "500").c_str(), nullptr, 10);
+            if (limit <= 0) limit = 500;
+            limit = std::min(limit, 2000);
+            std::vector<std::string> list;
+            int selected = -1;
+            if (sys.empty()) {
+                if (appState.mode != AppState::Mode::RomList) {
+                    fail(409, "no system open; pass ?system=<name> (see GET /api/systems)");
+                    return res;
+                }
+                sys = appState.curSystem;
+                list = appState.roms;
+                selected = appState.idx;
+            } else {
+                auto sit = std::find(appState.systems.begin(), appState.systems.end(), sys);
+                if (sit == appState.systems.end()) {
+                    fail(404, "unknown system: " + sys + " (see GET /api/systems)");
+                    return res;
+                }
+                if (sys == appState.curSystem && appState.mode == AppState::Mode::RomList) {
+                    list = appState.roms;
+                    selected = appState.idx;
+                } else {
+                    // Not the open system: scan its folder the same way the
+                    // systems list does (no selection to report).
+                    list = getRoms(joinPath(cfg.romsDir, sys), cfg.systems.at(sys));
+                }
+            }
+            const int total = (int)list.size();
+            std::vector<std::string> page;
+            for (int i = offset; i < total && (int)page.size() < limit; ++i)
+                page.push_back(list[i]);
+            res.body = "{\"system\":\"" + jsonEscape(sys) + "\""
+                       + ",\"count\":" + std::to_string(total)
+                       + ",\"offset\":" + std::to_string(offset)
+                       + ",\"selected\":" + std::to_string(selected)
+                       + ",\"roms\":" + jsonArr(page) + "}";
+        } else if (p == "/api/input" && isPost) {
+            // One key press, exactly like a --script injection: the key joins
+            // the inject list and fires on the next frame (hold_frames keeps a
+            // direction held for N frames, for tap-vs-hold behaviour).
+            std::string key = lower(req.jsonStr("key", ""));
+            if (key == "a" || key == "select") key = "sel";
+            else if (key == "b") key = "back";
+            else if (key == "start") key = "menu";
+            static const char* kApiKeys[] = {
+                "up", "down", "left", "right", "sel", "back", "menu", "view",
+                "x", "y", "pageup", "pagedown", "volu", "voldown", "briup",
+                "bridown", "fav"};
+            bool known = false;
+            for (const char* k : kApiKeys)
+                if (key == k) { known = true; break; }
+            if (!known) {
+                fail(400, "unknown key; use one of: up down left right sel(a) "
+                          "back(b) menu(start) view x y pageup pagedown volu "
+                          "voldown briup bridown fav");
+                return res;
+            }
+            int hold = std::clamp(req.jsonInt("hold_frames", 0), 0, 600);
+            Inject inj;
+            inj.frame = frameCount + 1;   // fires on the next frame
+            inj.frames = hold > 0 ? hold : 1;
+            inj.key = key;
+            injects.push_back(inj);
+            res.body = "{\"ok\":true,\"key\":\"" + key + "\""
+                       ",\"fireFrame\":" + std::to_string(inj.frame)
+                       + ",\"frames\":" + std::to_string(inj.frames) + "}";
+        } else if (p == "/api/launch" && isPost) {
+            // Start a game through the exact path the UI takes on A over a
+            // rom: pick the system and title, raise playRequested; the launch
+            // panel draws for one frame and launchGame() then blocks until
+            // the emulator exits (the API is unreachable while it does).
+            std::string sys = req.jsonStr("system", "");
+            std::string rom = req.jsonStr("rom", "");
+            std::string idxRaw;
+            const bool hasIndex = req.jsonFind("index", idxRaw);
+            const int wantIdx = hasIndex ? (int)std::strtol(idxRaw.c_str(), nullptr, 10) : -1;
+
+            if (!sys.empty() &&
+                (appState.mode != AppState::Mode::RomList || sys != appState.curSystem)) {
+                auto sit = std::find(appState.systems.begin(), appState.systems.end(), sys);
+                if (sit == appState.systems.end()) {
+                    fail(404, "unknown system: " + sys + " (see GET /api/systems)");
+                    return res;
+                }
+                enterRomView(appState, cfg, (int)(sit - appState.systems.begin()));
+            }
+            if (appState.mode != AppState::Mode::RomList) {
+                fail(409, "no system open; pass {\"system\":...}");
+                return res;
+            }
+            if (appState.roms.empty()) {
+                fail(409, "system \"" + appState.curSystem + "\" has no roms");
+                return res;
+            }
+            if (hasIndex) {
+                if (wantIdx < 0 || wantIdx >= (int)appState.roms.size()) {
+                    fail(400, "index out of range (0.." +
+                                  std::to_string((int)appState.roms.size() - 1) + ")");
+                    return res;
+                }
+                appState.idx = wantIdx;
+            } else if (!rom.empty()) {
+                int found = -1;
+                for (int i = 0; i < (int)appState.roms.size(); ++i)
+                    if (appState.roms[i] == rom) { found = i; break; }
+                if (found < 0)
+                    for (int i = 0; i < (int)appState.roms.size(); ++i)
+                        if (ciEq(appState.roms[i], rom)) { found = i; break; }
+                if (found < 0) {
+                    const bool hidden = std::find(appState.allRoms.begin(),
+                                                  appState.allRoms.end(), rom) !=
+                                        appState.allRoms.end();
+                    fail(hidden ? 409 : 404,
+                         hidden ? "rom is hidden by the active filter (favorites?)"
+                                : "rom not found in " + appState.curSystem);
+                    return res;
+                }
+                appState.idx = found;
+            } else if (!sys.empty()) {
+                // System only, no title: the system was opened above; leave
+                // the selection where it is instead of launching anything.
+                res.body = "{\"ok\":true,\"opened\":\"" + jsonEscape(appState.curSystem) + "\"}";
+                logDone();
+                return res;
+            } else {
+                fail(400, "need \"rom\" or \"index\" (or just \"system\" to open one)");
+                return res;
+            }
+            appState.playRequested = true;
+            res.body = "{\"ok\":true,\"launching\":\""
+                       + jsonEscape(appState.curSystem + "/" + appState.roms[appState.idx]) + "\"}";
+        } else if (p == "/api/screenshot" && isGet) {
+            // The same readback the --snapshot path uses, done here on the
+            // main thread: the frame last presented (this frame has not drawn
+            // yet). PNG bytes go out as image/png.
+            SDL_RenderFlush(ren);
+            SDL_Delay(30);
+            int ow = 0, oh = 0;
+            SDL_GetRendererOutputSize(ren, &ow, &oh);
+            SDL_Surface* surf =
+                SDL_CreateRGBSurfaceWithFormat(0, ow, oh, 32, SDL_PIXELFORMAT_RGBA32);
+            if (!surf) {
+                fail(500, std::string("surface: ") + SDL_GetError());
+                return res;
+            }
+            SDL_RenderReadPixels(ren, nullptr, SDL_PIXELFORMAT_RGBA32, surf->pixels, surf->pitch);
+            const std::string tmp =
+                "/tmp/launcher-api-" + std::to_string((long)getpid()) + ".png";
+            const bool saved = IMG_SavePNG(surf, tmp.c_str()) == 0;
+            const std::string err = saved ? std::string() : SDL_GetError();
+            SDL_FreeSurface(surf);
+            if (!saved) {
+                fail(500, "png: " + err);
+                return res;
+            }
+            std::ifstream f(tmp, std::ios::binary);
+            std::string png((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+            std::remove(tmp.c_str());
+            if (png.empty()) {
+                fail(500, "png encode failed");
+                return res;
+            }
+            res.contentType = "image/png";
+            res.body = std::move(png);
+        } else if (p == "/api/volume" && isPost) {
+            // Same path as the d-pad shortcut: apply, then refresh the menu
+            // card so the SOUND row shows what was set.
+            const int level = req.jsonInt("level", cfg.volume);
+            const bool mute = req.jsonBool("mute", cfg.volumeMuted != 0);
+            setVolume(cfg, level, mute);
+            appState.menu.setSoundSettings(cfg.volume, cfg.volumeMuted);
+            res.body = "{\"ok\":true,\"volume\":" + std::to_string(cfg.volume)
+                       + ",\"muted\":" + b2s(cfg.volumeMuted != 0) + "}";
+        } else if (p == "/api/brightness" && isPost) {
+            setBrightness(cfg, req.jsonInt("level", cfg.lcdBrightness));
+            res.body = "{\"ok\":true,\"brightness\":" + std::to_string(cfg.lcdBrightness) + "}";
+        } else if (p == "/api/music" && isPost) {
+            // The MUSIC row of the SOUND card, from a script: the player
+            // follows cfg and volume.ini remembers the choice.
+            const bool on = req.jsonBool("on", cfg.musicEnabled == 0);
+            setMusicEnabled(cfg, on);
+            appState.menu.setMusicEnabled(on);
+            res.body = "{\"ok\":true,\"musicEnabled\":" + std::to_string(cfg.musicEnabled) + "}";
+        } else if (p == "/api/rescan" && isPost) {
+            rescanRomFolders(appState, cfg);
+            res.body = "{\"ok\":true,\"systems\":" + std::to_string((int)appState.systems.size()) + "}";
+        } else if (p == "/api/menu" && (isGet || isPost)) {
+            if (isPost) {
+                const std::string action = lower(req.jsonStr("action", ""));
+                if (action == "open") appState.menu.open();
+                else if (action == "close") appState.menu.close();
+                else if (action == "toggle") appState.menu.toggle();
+                else if (action == "up") appState.menu.handleInput(0);
+                else if (action == "down") appState.menu.handleInput(1);
+                else if (action == "select") appState.menu.handleInput(2);
+                else if (action == "left") appState.menu.handleInput(3);
+                else if (action == "right") appState.menu.handleInput(4);
+                else if (action == "back") appState.menu.back();
+                else {
+                    fail(400, "unknown action; use open close toggle up down "
+                              "left right select back");
+                    return res;
+                }
+            }
+            res.body = "{\"visible\":" + b2s(appState.menu.isVisible())
+                       + ",\"open\":" + b2s(appState.menu.isOpen())
+                       + ",\"submenu\":" + b2s(appState.menu.submenuOpen())
+                       + ",\"selection\":" + std::to_string(appState.menu.getSelection()) + "}";
+        } else if (p == "/api/config" && isGet) {
+            res.body = "{\"romsDir\":\"" + jsonEscape(cfg.romsDir) + "\""
+                       + ",\"display\":{\"width\":" + std::to_string(cfg.logicalW)
+                       + ",\"height\":" + std::to_string(cfg.logicalH) + "}"
+                       + ",\"scales\":{\"title\":" + f2(cfg.titleScale)
+                       + ",\"chrome\":" + f2(cfg.chromeScale)
+                       + ",\"menu\":" + f2(cfg.menuScale) + "}"
+                       + ",\"volume\":" + std::to_string(cfg.volume)
+                       + ",\"volumeMuted\":" + b2s(cfg.volumeMuted != 0)
+                       + ",\"brightness\":" + std::to_string(cfg.lcdBrightness)
+                       + ",\"musicEnabled\":" + std::to_string(cfg.musicEnabled)
+                       + ",\"coresDir\":\"" + jsonEscape(cfg.coresDir) + "\""
+                       + ",\"launchCommand\":\"" + jsonEscape(cfg.launch.command) + "\""
+                       + ",\"api\":{\"port\":" + std::to_string(apiServer.port())
+                       + ",\"bind\":\"" + jsonEscape(apiServer.bind()) + "\"}"
+                       + "}";
+        } else if (p == "/api/quit" && isPost) {
+            // The response is flushed by the server before the loop winds
+            // down, so the caller sees the goodbye, not a dead connection.
+            running = false;
+            res.body = "{\"ok\":true,\"message\":\"shutting down\"}";
+        } else {
+            // Wrong method on a known endpoint, or nothing at all: say which.
+            static const struct { const char* path; const char* method; } kEndpoints[] = {
+                {"/api/ping", "GET"}, {"/api/status", "GET"}, {"/api/systems", "GET"},
+                {"/api/roms", "GET"}, {"/api/input", "POST"}, {"/api/launch", "POST"},
+                {"/api/screenshot", "GET"}, {"/api/volume", "POST"},
+                {"/api/brightness", "POST"}, {"/api/music", "POST"},
+                {"/api/rescan", "POST"}, {"/api/menu", "GET or POST"},
+                {"/api/config", "GET"}, {"/api/quit", "POST"},
+            };
+            for (const auto& e : kEndpoints) {
+                if (p == e.path) {
+                    fail(405, std::string(e.method) + " expected for " + p);
+                    return res;
+                }
+            }
+            if (startsWith(p, "/api/")) {
+                std::string msg = "unknown endpoint: " + p + "; available:";
+                for (const auto& e : kEndpoints) msg += std::string(" ") + e.path;
+                fail(404, msg);
+            } else {
+                fail(404, "not found; the control API lives under /api/ - GET /api/ping");
+            }
+            return res;
+        }
+        logDone();
+        return res;
+    };
+    if (cfg.apiEnabled) {
+        if (apiServer.start(cfg.apiBind, cfg.apiPort))
+            std::fprintf(stderr, "api: listening on http://%s:%d/api/\n",
+                         apiServer.bind().c_str(), apiServer.port());
+        else
+            std::fprintf(stderr, "api: cannot bind %s:%d (%s) - continuing without the control API\n",
+                         cfg.apiBind.c_str(), cfg.apiPort, std::strerror(errno));
+    }
+
     while (running) {
         Uint64 tNow = SDL_GetPerformanceCounter();
         // Use the real frame time, clamped only to protect the easing math after
@@ -8003,6 +8426,10 @@ int main(int argc, char** argv) {
             else if (inj.key == "bridown") in.briDown = true;
             else if (inj.key == "fav") in.fav = true;
         }
+        // Control API: one non-blocking pass per frame. Commands run here, on
+        // the main thread, with direct access to the app state; /api/input
+        // keys join the inject list above and fire from the next frame on.
+        if (apiServer.running()) apiServer.poll(apiHandler);
         // select + d-pad up/down is the global volume shortcut, and select + d-pad
         // left/right the backlight shortcut. Both are handled before the menu and
         // the view panel so they work from every screen, and readGamepad already
@@ -8263,6 +8690,7 @@ int main(int argc, char** argv) {
     appState.backgrounds.dispose();
     pad.close();
     gMusic.shutdown();
+    apiServer.stop();
     SDL_DestroyRenderer(ren);
     SDL_DestroyWindow(win);
     SDL_Quit();
