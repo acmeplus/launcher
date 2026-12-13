@@ -7,7 +7,9 @@
 #include <ctime>
 #include <fstream>
 #include <sstream>
+#if defined(__linux__)
 #include <malloc.h>
+#endif
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -7273,7 +7275,9 @@ static void releaseViewMemory(AppState& st) {
     st.descOldText.clear();
     st.titleText.clear();
     st.titleOldText.clear();
+#if defined(__linux__)
     malloc_trim(0);
+#endif
 }
 
 static void reloadViewMemory(AppState& st, const AppConfig& cfg) {
@@ -7359,6 +7363,7 @@ int main(int argc, char** argv) {
         int frames = 1;
         double at = -1.0;         // time-based press: fire when the loop has run for `at` seconds
         double hold = 1.0 / 61.0; // seconds held, for the time-based form
+        bool holdExplicit = false; // "T:key:N" with an N: the press really is a hold
         bool fired = false;
     };
     std::vector<Inject> injects;  // --script "F:key[,F:key:N]...": press key at frame F,
@@ -7474,9 +7479,11 @@ int main(int argc, char** argv) {
                     if (when.find('.') != std::string::npos) {
                         inj.at = std::atof(when.c_str());
                         inj.hold = (holdSec > 0.0) ? holdSec : (double)held / 61.0;
+                        inj.holdExplicit = holdSec > 0.0;
                     } else {
                         inj.frame = std::atoi(when.c_str());
                         inj.frames = (holdSec > 0.0) ? std::max(1, (int)(holdSec * 61.0)) : held;
+                        inj.holdExplicit = holdSec > 0.0;
                     }
                     injects.push_back(inj);
                 }
@@ -7608,6 +7615,34 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    // Remote X11 sessions (ssh -X to XQuartz) cannot use the X11 backend's
+    // local-display paths: the GL renderer goes through GLX, which XQuartz
+    // refuses for indirect connections (BadValue on X_GLXCreateContext), and
+    // the software renderer's window framebuffer is GL-backed by default -
+    // GLX again, or XShm with SDL_FRAMEBUFFER_ACCELERATION=0, which fails
+    // with BadRequest because the shm segment lives on the server side.
+    // Xlib's default error handler exits on both, and SDL2 only traps
+    // BadAccess. Route X11 through EGL instead: Mesa's EGL does not use the
+    // server's GLX, renders with llvmpipe on the CPU and sends frames with
+    // plain X calls (the DRI3 warnings at startup are expected). Both hints
+    // must be set before SDL_CreateWindow. Handhelds (knulli's SDL2 has no
+    // X11 video driver) and macOS (cocoa) do not take this branch; an
+    // explicit SDL_RENDER_DRIVER / SDL_VIDEO_X11_FORCE_EGL still wins.
+    const char* vid0 = SDL_GetCurrentVideoDriver();
+    if (vid0 && std::string(vid0) == "x11") {
+        if (!SDL_GetHint(SDL_HINT_VIDEO_X11_FORCE_EGL))
+            SDL_SetHint(SDL_HINT_VIDEO_X11_FORCE_EGL, "1");
+        if (!SDL_GetHint(SDL_HINT_RENDER_DRIVER))
+            SDL_SetHint(SDL_HINT_RENDER_DRIVER, "opengles2");
+    }
+    if (getenv("LAUNCHER_DEBUG")) {
+        const char* vid = SDL_GetCurrentVideoDriver();
+        const char* rd = SDL_GetHint(SDL_HINT_RENDER_DRIVER);
+        const char* egl = SDL_GetHint(SDL_HINT_VIDEO_X11_FORCE_EGL);
+        std::fprintf(stderr, "render: video=%s renderer-hint=%s egl=%s\n",
+                     vid ? vid : "?", rd ? rd : "(default)", egl ? egl : "(default)");
+    }
+
     // No [display] in config.ini: use the panel's own mode so the UI fills the
     // screen instead of being letterboxed.
     if (!cfg.displayFromConfig) {
@@ -7655,6 +7690,10 @@ int main(int argc, char** argv) {
         return 1;
     }
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "0");
+    // Normal creation path: on X11 the hints above make SDL pick the
+    // opengles2 renderer over EGL (llvmpipe + plain X presents), which is the
+    // only combination that survives a remote/forwarded display; everywhere
+    // else the accelerated attempt proceeds as before.
     SDL_Renderer* ren = SDL_CreateRenderer(win, -1,
                                             SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
     if (!ren) ren = SDL_CreateRenderer(win, -1, 0);
@@ -7664,6 +7703,12 @@ int main(int argc, char** argv) {
         gMusic.shutdown();
         SDL_Quit();
         return 1;
+    }
+    if (getenv("LAUNCHER_DEBUG")) {
+        SDL_RendererInfo ri{};
+        SDL_GetRendererInfo(ren, &ri);
+        std::fprintf(stderr, "render: created renderer=%s\n",
+                     ri.name ? (const char*)ri.name : "?");
     }
     SDL_RenderSetLogicalSize(ren, cfg.logicalW, cfg.logicalH);
     SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
@@ -7696,6 +7741,14 @@ int main(int argc, char** argv) {
         }
     }
     appState.systems = getSystems(cfg.romsDir, cfg.systems);
+    if (getenv("LAUNCHER_DEBUG")) {
+        std::string joined;
+        for (auto& s : appState.systems) {
+            if (!joined.empty()) joined += ",";
+            joined += s;
+        }
+        std::fprintf(stderr, "systems: %s\n", joined.c_str());
+    }
     loadFavorites(cfg, appState);
     loadResume(cfg, appState);
     // Start where the previous session left off: the system the strip was on, or
@@ -7833,8 +7886,12 @@ int main(int argc, char** argv) {
         // exercise the tap-vs-hold behaviour of Select without a hand on the pad.
         SyntheticPad synth;
         for (const auto& inj : injects) {
+            // The synthetic-pad loop is for real holds ("T:key:N", "F:key:N"). A
+            // time-based press without an explicit hold is a tap: the direct
+            // injection loop below fires it for exactly one frame, and letting
+            // this loop fire it too would move the selection twice per press.
             bool on = (inj.at >= 0.0)
-                        ? (elapsed >= inj.at && elapsed < inj.at + inj.hold)
+                        ? (inj.holdExplicit && elapsed >= inj.at && elapsed < inj.at + inj.hold)
                         : (frameCount >= inj.frame && frameCount < inj.frame + inj.frames);
             if (!on) continue;
             if (inj.key == "sel") synth.select = true;
@@ -7898,6 +7955,7 @@ int main(int argc, char** argv) {
                     inj.key = trim(s.substr(0, c));
                     double h = std::atof(s.substr(c + 1).c_str());
                     inj.hold = (h > 0.0) ? h : 0.03;
+                    inj.holdExplicit = h > 0.0;
                 } else {
                     inj.key = s;
                     inj.hold = 0.03;
@@ -7926,7 +7984,7 @@ int main(int argc, char** argv) {
                              inj.key.c_str(), elapsed, frameCount);
             if (inj.key == "menu") in.menu = true;
             else if (inj.key == "view") in.viewMenu = true;
-            else if (inj.key == "select") in.select = true;
+            else if (inj.key == "select" || inj.key == "sel") in.select = true;
             else if (inj.key == "back") in.back = true;
             else if (inj.key == "x") in.gridToggle = true;
             else if (inj.key == "y") in.end_ = true;
