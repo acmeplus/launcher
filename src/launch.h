@@ -58,7 +58,10 @@ struct LaunchSettings {
     // Devices without knulli's configgen (the ATM7013/NGM, for instance) run the
     // emulator straight from a shell command. `command` in [launch] is the global
     // template, `command` in [roms.<system>] overrides it per system. Placeholders:
-    //   {rom} {core} {system} {systemname} {name} {emulator} {thumbnail}
+    //   {rom} {core} {libretro} {system} {systemname} {name} {emulator} {thumbnail}
+    // {libretro} expands to " --libretro <core>" when the system has a core set and
+    // to nothing otherwise, so a launch without a configured core does not hand the
+    // emulator a bogus core argument.
     std::string command;
     // Path of the RetroArch --appendconfig file the launcher writes from the
     // [core.<core>] and [system.<system>] sections of config.ini before each
@@ -163,6 +166,9 @@ inline std::string expandCommand(const std::string& tmpl, const GameInfo& g) {
             if (j != std::string::npos) {
                 std::string key = tmpl.substr(i + 1, j - i - 1);
                 if (key == "rom")            out += g.rom;
+                else if (key == "libretro") {
+                    if (!g.core.empty()) out += " --libretro " + g.core;
+                }
                 else if (key == "core")      out += g.core;
                 else if (key == "system")    out += g.system;
                 else if (key == "systemname") out += g.systemName;

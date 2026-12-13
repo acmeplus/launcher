@@ -187,6 +187,35 @@ static inline int headerFontPx(const AppConfig& cfg) {
     return clampi(fontPx(cfg, 0.030, cfg.chromeScale), 9, 18);
 }
 
+// Device model string, e.g. "TrimUI Brick" from /proc/device-tree/model on the
+// handhelds (NUL/newline trimmed). Empty on desktop platforms, which have no
+// such node - the [scales] config section then simply never matches.
+static std::string deviceModel() {
+    std::ifstream f("/proc/device-tree/model");
+    if (!f) return "";
+    std::string s;
+    std::getline(f, s);
+    // The node is NUL-terminated; getline stops at the newline, so drop anything
+    // after the first NUL and trim whitespace.
+    size_t z = s.find('\0');
+    if (z != std::string::npos) s = s.substr(0, z);
+    size_t a = s.find_first_not_of(" \t\r\n");
+    size_t b = s.find_last_not_of(" \t\r\n");
+    if (a == std::string::npos) return "";
+    return s.substr(a, b - a + 1);
+}
+
+// Normalise a device name for matching: lower-case, and spaces/underscores
+// count as dashes so "TrimUI Brick", "trimui_brick" and "trimui-brick" are the
+// same key. Used for the [scales] section.
+static std::string normDeviceKey(std::string s) {
+    for (auto& c : s) {
+        if (c == ' ' || c == '_' || c == '-') c = '-';
+        else c = (char)std::tolower((unsigned char)c);
+    }
+    return s;
+}
+
 // The "app directory" is where config.ini, theme.ini, alias.txt and assets/
 // live. During development the binary is built in build/ and the app directory
 // is the repository root (exeDir/../). When installed by knulli the binary is
@@ -437,24 +466,56 @@ static void parseSettings(const std::string& baseDir, AppConfig& cfg) {
                 else if (v == "selected" || v == "current" || v == "one")
                     cfg.stripLabelsSelectedOnly = true;
             }
-            // Text scales, written as a factor (1.1) or a percentage (110).
-            // fontScale is the base for all three; the per-role keys adjust it.
-            auto num = [&](const char* key) {
-                auto k = settings.find(key);
-                if (k == settings.end()) return 1.0;
-                double v = std::atof(k->second.c_str());
-                if (v > 3.0) v /= 100.0;  // "110" means 110%
-                return v;
-            };
-            double base = num("fontScale");
-            cfg.titleScale = (float)clampd(base * num("titleScale"), 0.6, 2.0);
-            cfg.chromeScale = (float)clampd(base * num("chromeScale"), 0.6, 2.0);
-            cfg.menuScale = (float)clampd(base * num("menuScale"), 0.6, 2.0);
+            // Text scales are handled after this block: they also honour the
+            // per-device [scales] defaults, which apply with or without
+            // [settings] present.
             if (settings.count("highlightColor")) {
                 cfg.highlightColor = parseHighlightColor(settings["highlightColor"], cfg.highlightColor);
             } else if (settings.count("highlight")) {
                 cfg.highlightColor = parseHighlightColor(settings["highlight"], cfg.highlightColor);
             }
+        }
+        // Text scales, written as a factor (1.1) or a percentage (110).
+        // fontScale is the base for all three; the per-role keys adjust it.
+        // When a key is absent the [scales] section can supply a per-device
+        // default: it maps a normalised device model (from /proc/device-tree/
+        // model, e.g. "TrimUI Brick") to a base scale, so a small handheld
+        // panel can ship a bigger default than the desktop 100%. Explicit
+        // [settings] keys win over it, and the --font-scale/--title-scale/
+        // --chrome-scale/--menu-scale command line options win over everything
+        // (they replace the result after config load).
+        float devBase = 1.0f;
+        auto scalesIt = ini.find("scales");
+        if (scalesIt != ini.end()) {
+            std::string want = normDeviceKey(deviceModel());
+            if (!want.empty()) {
+                for (const auto& kv : scalesIt->second) {
+                    if (normDeviceKey(trim(kv.first)) == want) {
+                        double v = std::atof(kv.second.c_str());
+                        if (v > 3.0) v /= 100.0;  // "150" means 150%
+                        devBase = (float)clampd(v, 0.6, 2.0);
+                        break;
+                    }
+                }
+            }
+        }
+        static const std::unordered_map<std::string, std::string> kNoSettings;
+        const auto& sset = (settingsIt != ini.end()) ? settingsIt->second : kNoSettings;
+        auto num = [&](const char* key, double def) {
+            auto k = sset.find(key);
+            if (k == sset.end()) return def;
+            double v = std::atof(k->second.c_str());
+            if (v > 3.0) v /= 100.0;  // "110" means 110%
+            return v;
+        };
+        double base = num("fontScale", devBase);
+        cfg.titleScale = (float)clampd(base * num("titleScale", 1.0), 0.6, 2.0);
+        cfg.chromeScale = (float)clampd(base * num("chromeScale", 1.0), 0.6, 2.0);
+        cfg.menuScale = (float)clampd(base * num("menuScale", 1.0), 0.6, 2.0);
+        if (getenv("LAUNCHER_DEBUG")) {
+            std::fprintf(stderr, "scales: device \"%s\" base=%.2f title=%.2f chrome=%.2f menu=%.2f\n",
+                         deviceModel().c_str(), base, (double)cfg.titleScale,
+                         (double)cfg.chromeScale, (double)cfg.menuScale);
         }
         // [controller]: raw button indices for pads SDL does not map. Only the
         // keys that are present are changed, the rest keep the defaults.
@@ -7434,6 +7495,9 @@ int main(int argc, char** argv) {
     AppConfig cfg;
     parseSettings(baseDir, cfg);
     parseDisplay(baseDir, cfg);
+    if (getenv("LAUNCHER_DEBUG") && !cfg.launch.command.empty()) {
+        std::fprintf(stderr, "launch: shell command: %s\n", cfg.launch.command.c_str());
+    }
     // Command line wins over config.ini for the status widgets (test hooks).
     if (cliBattery >= 0) cfg.statusBattery = cliBattery;
     if (cliWifi >= 0) cfg.statusWifi = cliWifi;
