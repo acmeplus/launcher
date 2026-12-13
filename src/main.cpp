@@ -895,11 +895,122 @@ static void applyKnulliControllerConfig() {
     }
 }
 
-// Layouts for the pads knulli boards ship, in the same button order the
-// front-end uses for them (ps5000 / GPIO pads on rk3128, the Anbernic onboard
-// pads on the h700 family). Everything else gets the generic layout: the four
-// face buttons in SDL's usual order, select/start as the two middle buttons and
-// the first two axes as the d-pad. config.ini [controller] wins over both.
+// ---------------------------------------------------------------------------
+// knulli / EmulationStation controller database (es_input.cfg).
+//
+// /userdata/system/configs/emulationstation/es_input.cfg holds the user's
+// remaps, /usr/share/emulationstation/es_input.cfg the database shipped with
+// the image: hundreds of <inputConfig type="joystick" deviceName="...">
+// blocks giving the SDL button/axis indices EmulationStation uses for that
+// pad. When the connected pad's name matches an entry, those indices win
+// over the built-in per-device defaults - new handhelds are then supported
+// without a launcher change. config.ini [controller] still overrides
+// everything. Matching is by device name (exact first, else the longest
+// substring in either direction); GUIDs are not unique enough to key on (the
+// TrimUI Brick and Brick Pro share one and differ by one index).
+// ---------------------------------------------------------------------------
+static std::string xmlAttr(const std::string& line, const std::string& attr) {
+    size_t p = line.find(attr + "=\"");
+    if (p == std::string::npos) return "";
+    p += attr.size() + 2;
+    size_t q = line.find('"', p);
+    if (q == std::string::npos) return "";
+    return line.substr(p, q - p);
+}
+
+// Parse one es_input.cfg file; fill m from the block matching `name`.
+// Returns true when a block matched (fields it does not define keep their
+// previous value).
+static bool esInputParseFile(const std::string& path, const std::string& name,
+                             ControllerMap& m) {
+    if (name.empty()) return false;
+    std::ifstream f(path);
+    if (!f) return false;
+    std::vector<std::string> lines;
+    std::string line;
+    while (std::getline(f, line)) lines.push_back(line);
+
+    // Best-matching <inputConfig type="joystick"> block: exact name beats a
+    // substring match; among equal scores the longest deviceName wins.
+    int bestScore = 0, bestLen = -1, bestStart = -1, bestEnd = -1;
+    for (size_t i = 0; i < lines.size(); i++) {
+        if (lines[i].find("<inputConfig") == std::string::npos) continue;
+        if (lines[i].find("type=\"joystick\"") == std::string::npos) continue;
+        std::string dev = xmlAttr(lines[i], "deviceName");
+        if (dev.empty()) continue;
+        int score = 0;
+        if (dev == name) score = 2;
+        else if (dev.find(name) != std::string::npos ||
+                 name.find(dev) != std::string::npos) score = 1;
+        if (score == 0) continue;
+        if (score > bestScore || (score == bestScore && (int)dev.size() > bestLen)) {
+            size_t j = i;
+            for (; j < lines.size(); j++)
+                if (lines[j].find("</inputConfig>") != std::string::npos) break;
+            bestScore = score;
+            bestLen = (int)dev.size();
+            bestStart = (int)i;
+            bestEnd = (j < lines.size()) ? (int)j : (int)lines.size();
+        }
+    }
+    if (bestStart < 0) return false;
+
+    int pageup = -1, pagedown = -1;
+    for (size_t i = bestStart + 1; i < (size_t)bestEnd; i++) {
+        if (lines[i].find("<input ") == std::string::npos) continue;
+        std::string in = xmlAttr(lines[i], "name");
+        std::string type = xmlAttr(lines[i], "type");
+        int id = atoi(xmlAttr(lines[i], "id").c_str());
+        if (id < 0 || type.empty()) continue;
+        if (type == "button") {
+            if (in == "a") m.a = id;
+            else if (in == "b") m.b = id;
+            else if (in == "x") m.x = id;
+            else if (in == "y") m.y = id;
+            else if (in == "d") m.d = id;
+            else if (in == "start") m.start = id;
+            else if (in == "select") m.select = id;
+            else if (in == "l1") m.l1 = id;
+            else if (in == "r1") m.r1 = id;
+            else if (in == "l2") m.l2 = id;
+            else if (in == "r2") m.r2 = id;
+            else if (in == "up") m.up = id;
+            else if (in == "down") m.down = id;
+            else if (in == "left") m.left = id;
+            else if (in == "right") m.right = id;
+            else if (in == "pageup") pageup = id;
+            else if (in == "pagedown") pagedown = id;
+            // hotkey/l3/r3: nothing in the launcher maps them.
+        } else if (type == "axis") {
+            if (in == "joystick1left") m.axisX = id;
+            else if (in == "joystick1up") m.axisY = id;
+        }
+    }
+    // Some handhelds (the TrimUI family) name the shoulder buttons
+    // pageup/pagedown; they are the L/R buttons as far as the launcher
+    // cares. An explicit l1/r1 in the same block wins.
+    if (m.l1 < 0 && pageup >= 0) m.l1 = pageup;
+    if (m.r1 < 0 && pagedown >= 0) m.r1 = pagedown;
+    return true;
+}
+
+static void applyEsInputMap(ControllerMap& m, const std::string& name) {
+    const char* paths[] = {
+        "/userdata/system/configs/emulationstation/es_input.cfg",
+        "/usr/share/emulationstation/es_input.cfg",
+    };
+    for (const char* p : paths) {
+        if (esInputParseFile(p, name, m)) {
+            if (getenv("LAUNCHER_DEBUG"))
+                std::fprintf(stderr, "es_input: %s matched \"%s\"\n", p,
+                             name.c_str());
+            return;
+        }
+    }
+}
+
+// Built-in layouts for pads es_input.cfg does not cover (or is not present).
+// config.ini [controller] wins over everything, the ES database over these.
 static ControllerMap resolveControllerMap(const std::string& name, const ControllerMap& over,
                                          const std::string& guid = "") {
     ControllerMap m;
@@ -919,6 +1030,26 @@ static ControllerMap resolveControllerMap(const std::string& name, const Control
         m.a = 1; m.b = 0; m.x = 2; m.y = 3;
         m.start = 7; m.select = 6;
         m.l1 = 4; m.r1 = 5;
+        m.axisX = 0; m.axisY = 1;
+    } else if (name.find("TRIMUI Brick Pro Controller") != std::string::npos) {
+        // TrimUI Brick Pro onboard pad (trimui_inputd virtual gamepad): the
+        // face buttons are not in SDL's order (physical A is evdev BTN_B) and
+        // select/start sit behind the shoulders. Same GUID as the plain Brick
+        // but every index is shifted by one (the Pro has an analog stick), so
+        // match on the name. These are knulli's es_input.cfg indices; the dpad
+        // is hat 0.
+        m.a = 6;  m.b = 5;  m.x = 7;  m.y = 8;
+        m.select = 13; m.start = 14;
+        m.l1 = 9;  m.r1 = 10;
+        m.l2 = 11; m.r2 = 12;
+        m.axisX = 0; m.axisY = 1;
+    } else if (name.find("TRIMUI Brick Controller") != std::string::npos) {
+        // TrimUI Brick onboard pad: same layout as the Pro one index lower
+        // (knulli's es_input.cfg indices; dpad is hat 0).
+        m.a = 5;  m.b = 4;  m.x = 6;  m.y = 7;
+        m.select = 12; m.start = 13;
+        m.l1 = 8;  m.r1 = 9;
+        m.l2 = 10; m.r2 = 11;
         m.axisX = 0; m.axisY = 1;
     } else if (name.find("Anbernic") != std::string::npos ||
                guid == "19000000010000000100000000010000") {
@@ -947,6 +1078,9 @@ static ControllerMap resolveControllerMap(const std::string& name, const Control
         m.l1 = 4; m.r1 = 5; m.l2 = 6; m.r2 = 7;
         m.axisX = 0; m.axisY = 1;
     }
+    // The ES/knulli controller database wins over the built-in defaults
+    // above; config.ini [controller] (below) wins over that.
+    applyEsInputMap(m, name);
     auto pick = [&](int v, int& out) { if (v >= 0) out = v; };
     pick(over.a, m.a);
     pick(over.b, m.b);
