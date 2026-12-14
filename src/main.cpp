@@ -118,6 +118,7 @@ struct AppConfig {
     // a broken file is all there is.
     bool videoEnabled = true;
     int videoDelayMs = 450;   // how long the selection settles before a clip starts
+    int videoFadeMs = 250;    // cross-fade from the still cover to the first clip frames
     int videoThreads = 2;     // ffmpeg decoder threads; the renderer keeps the rest
     bool showHints = true;      // controller hint bar at the bottom of every view
     // config.ini [settings] hintShade / hintShadeAlpha: the hint bar sits on a
@@ -611,6 +612,9 @@ static void parseSettings(const std::string& baseDir, AppConfig& cfg) {
             found = v.find("delay");
             if (found != v.end())
                 cfg.videoDelayMs = clampi(std::atoi(found->second.c_str()), 0, 5000);
+            found = v.find("fade");
+            if (found != v.end())
+                cfg.videoFadeMs = clampi(std::atoi(found->second.c_str()), 0, 2000);
             found = v.find("threads");
             if (found != v.end())
                 cfg.videoThreads = clampi(std::atoi(found->second.c_str()), 1, 4);
@@ -6615,7 +6619,8 @@ if (shadowOn) {
             SDL_Texture* tex;
         };
         auto emitStrips = [&](bool mirrored, const std::vector<SDL_Texture*>& texPerCard,
-                              std::vector<FlowStrip>& out, SDL_Texture* vidTex = nullptr) {
+                              std::vector<FlowStrip>& out, SDL_Texture* vidTex = nullptr,
+                              float alphaScale = 1.0f) {
             for (int ci = 0; ci < (int)cards.size(); ++ci) {
                 SDL_Texture* tex = texPerCard[ci];
                 if (!tex) continue;
@@ -6650,9 +6655,9 @@ if (shadowOn) {
                     vv[2].position.x = x1Bot; vv[2].position.y = y1B;
                     vv[3].position.x = x0Bot; vv[3].position.y = y0B;
                     Uint8 dim = (Uint8)c.bright;
-                    Uint8 alpha = (Uint8)(c.fade * 255.0f);
+                    Uint8 alpha = (Uint8)(c.fade * 255.0f * alphaScale);
                     if (vidRefl) {
-                        Uint8 aTop = (Uint8)(c.fade * 255.0f * kReflectionOpacity + 0.5f);
+                        Uint8 aTop = (Uint8)(c.fade * 255.0f * kReflectionOpacity * alphaScale + 0.5f);
                         vv[0].color.a = aTop; vv[1].color.a = aTop;
                         vv[2].color.a = 0;    vv[3].color.a = 0;
                     } else {
@@ -6702,13 +6707,40 @@ if (shadowOn) {
         // reuses the same texture - the mirrored geometry reads as a
         // reflection of the video, and it stays in sync for free. Side cards
         // keep their still covers: one decoder, one animating card.
-        if (gVideo.playing()) {
-            if (SDL_Texture* vt = gVideo.texture()) {
-                for (size_t i = 0; i < cards.size(); ++i) {
-                    if (st.roms[cards[i].rom] == gVideo.rom()) {
-                        coverTex[i] = vt;
-                        if (g.reflH > 0) reflTex[i] = vt;
-                    }
+        //
+        // The hand-over is a short cross-fade (cfg.videoFadeMs): the still
+        // card keeps drawing while the clip's strips go on top with rising
+        // vertex alpha - blending opaque frames over the opaque still IS the
+        // cross-fade, so neither layer needs its own fade-out. When the fade
+        // completes the still steps aside (the swap below) and the overlay
+        // passes stop costing anything.
+        SDL_Texture* vt = gVideo.playing() ? gVideo.texture() : nullptr;
+        float vidFade = 1.0f;   // 0..1 cross-fade progress; 1 = fully handed over
+        {
+            // The fade clock runs from the frame the clip first appears; it
+            // resets whenever playback stops (focus move, launch, loop gap),
+            // so a re-played clip fades in again.
+            static Uint64 s_vidFadeAt = 0;
+            static bool  s_vidWasPlaying = false;
+            const Uint64 vNow = SDL_GetPerformanceCounter();
+            if (vt) {
+                if (!s_vidWasPlaying) s_vidFadeAt = vNow;
+                s_vidWasPlaying = true;
+                // Counter units -> ms the same way the settle timer does:
+                // ms * freq / 1000 is the fade's length in counter ticks.
+                const double fadeCounts = (double)std::max(1, cfg.videoFadeMs) *
+                                          (double)SDL_GetPerformanceFrequency() / 1000.0;
+                vidFade = (float)((double)(vNow - s_vidFadeAt) / fadeCounts);
+                if (vidFade > 1.0f) vidFade = 1.0f;
+            } else {
+                s_vidWasPlaying = false;
+            }
+        }
+        if (vt && vidFade >= 1.0f) {
+            for (size_t i = 0; i < cards.size(); ++i) {
+                if (st.roms[cards[i].rom] == gVideo.rom()) {
+                    coverTex[i] = vt;
+                    if (g.reflH > 0) reflTex[i] = vt;
                 }
             }
         }
@@ -6718,10 +6750,22 @@ if (shadowOn) {
         if (g.reflH > 0) {
             // The live frame texture, when one plays, needs the mirror
             // treatment in the reflected pass (see emitStrips).
-            SDL_Texture* vidTex = gVideo.playing() ? gVideo.texture() : nullptr;
+            SDL_Texture* vidTex = (vt && vidFade >= 1.0f) ? vt : nullptr;
             emitStrips(true, reflTex, reflStrips, vidTex);
         }
         emitStrips(false, coverTex, coverStrips);
+        // Cross-fade overlay: the clip's strips for the focused card only,
+        // drawn over that card's still (and its baked reflection) with the
+        // fade's alpha. Same geometry source, so it tracks a card still in
+        // motion pixel-for-pixel.
+        std::vector<FlowStrip> vidCovStrips, vidReflStrips;
+        if (vt && vidFade < 1.0f) {
+            std::vector<SDL_Texture*> onlyVid(cards.size(), nullptr);
+            for (size_t i = 0; i < cards.size(); ++i)
+                if (st.roms[cards[i].rom] == gVideo.rom()) onlyVid[i] = vt;
+            if (g.reflH > 0) emitStrips(true, onlyVid, vidReflStrips, vt, vidFade);
+            emitStrips(false, onlyVid, vidCovStrips, nullptr, vidFade);
+        }
         // Draw order, per whole card, far to near: the carousel sorts by the
         // card's depth (its deck is a real 3D line of covers, so depth order is
         // the deck order); the classic fan sorts by |d|, outermost first, so
@@ -6832,6 +6876,9 @@ if (shadowOn) {
         SDL_RenderSetClipRect(ui.getRenderer(), &fanClip);
 
         // Reflections first (behind), then covers - each pass far to near by depth.
+        // The cross-fade overlays (if any) follow their own pass: same card,
+        // drawn on top of its still strips. Single-card lists, already in
+        // emission order - no sort needed.
         bool geoOk = true;
         for (const FlowStrip& s : reflStrips) {
             if (SDL_RenderGeometry(ui.getRenderer(), s.tex, s.vv, 4, quadIdx, 6) != 0) {
@@ -6840,7 +6887,23 @@ if (shadowOn) {
             }
         }
         if (geoOk) {
+            for (const FlowStrip& s : vidReflStrips) {
+                if (SDL_RenderGeometry(ui.getRenderer(), s.tex, s.vv, 4, quadIdx, 6) != 0) {
+                    geoOk = false;
+                    break;
+                }
+            }
+        }
+        if (geoOk) {
             for (const FlowStrip& s : coverStrips) {
+                if (SDL_RenderGeometry(ui.getRenderer(), s.tex, s.vv, 4, quadIdx, 6) != 0) {
+                    geoOk = false;
+                    break;
+                }
+            }
+        }
+        if (geoOk) {
+            for (const FlowStrip& s : vidCovStrips) {
                 if (SDL_RenderGeometry(ui.getRenderer(), s.tex, s.vv, 4, quadIdx, 6) != 0) {
                     geoOk = false;
                     break;
