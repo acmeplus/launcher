@@ -209,6 +209,10 @@ inline bool VideoPreview::begin(const std::string& path, const std::string& rom,
     tex_ = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888,
                              SDL_TEXTUREACCESS_STREAMING, boxW_, boxH_);
     if (!tex_) return false;
+    // Blend, like the baked shadow/reflection textures: with the default
+    // (none) the geometry pass writes opaque and the reflection's per-vertex
+    // alpha fade would be discarded by the renderer.
+    SDL_SetTextureBlendMode(tex_, SDL_BLENDMODE_BLEND);
 
     front_.assign(frameBytes_, 0);
 

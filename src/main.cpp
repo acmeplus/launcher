@@ -6611,12 +6611,22 @@ if (shadowOn) {
             SDL_Texture* tex;
         };
         auto emitStrips = [&](bool mirrored, const std::vector<SDL_Texture*>& texPerCard,
-                              std::vector<FlowStrip>& out) {
+                              std::vector<FlowStrip>& out, SDL_Texture* vidTex = nullptr) {
             for (int ci = 0; ci < (int)cards.size(); ++ci) {
                 SDL_Texture* tex = texPerCard[ci];
                 if (!tex) continue;
                 const FlowCard& c = cards[ci];
                 if (c.fade <= 0.0f) continue;   // fully faded out: nothing to draw
+                // A live video frame in the mirrored pass: still covers arrive
+                // with their reflection pre-baked (vertically mirrored, squashed
+                // and alpha-faded by buildCoverReflection), but a video frame is
+                // a raw forward-oriented bitmap. Mirror it at draw time instead:
+                // flip the V mapping so the frame's bottom row sits at the
+                // contact line, and fade the vertex alpha from the baked
+                // reflection's contact-line opacity down to nothing - a linear
+                // stand-in for the baked (1-t)^2 curve, which over a ~75 px
+                // band under moving footage does not read differently.
+                const bool vidRefl = mirrored && vidTex && tex == vidTex;
                 float halfW = c.lw, halfH = c.lh;
                 for (int i = 0; i < kSlices; ++i) {
                     float u0 = (float)i / kSlices, u1 = (float)(i + 1) / kSlices;
@@ -6637,13 +6647,22 @@ if (shadowOn) {
                     vv[3].position.x = x0Bot; vv[3].position.y = y0B;
                     Uint8 dim = (Uint8)c.bright;
                     Uint8 alpha = (Uint8)(c.fade * 255.0f);
-                    for (int k = 0; k < 4; ++k) {
-                        vv[k].color.r = dim; vv[k].color.g = dim; vv[k].color.b = dim; vv[k].color.a = alpha;
+                    if (vidRefl) {
+                        Uint8 aTop = (Uint8)(c.fade * 255.0f * kReflectionOpacity + 0.5f);
+                        vv[0].color.a = aTop; vv[1].color.a = aTop;
+                        vv[2].color.a = 0;    vv[3].color.a = 0;
+                    } else {
+                        for (int k = 0; k < 4; ++k) vv[k].color.a = alpha;
                     }
-                    vv[0].tex_coord.x = u0; vv[0].tex_coord.y = 0.0f;
-                    vv[1].tex_coord.x = u1; vv[1].tex_coord.y = 0.0f;
-                    vv[2].tex_coord.x = u1; vv[2].tex_coord.y = 1.0f;
-                    vv[3].tex_coord.x = u0; vv[3].tex_coord.y = 1.0f;
+                    for (int k = 0; k < 4; ++k) {
+                        vv[k].color.r = dim; vv[k].color.g = dim; vv[k].color.b = dim;
+                    }
+                    const float vTop = vidRefl ? 1.0f : 0.0f;
+                    const float vBot = vidRefl ? 0.0f : 1.0f;
+                    vv[0].tex_coord.x = u0; vv[0].tex_coord.y = vTop;
+                    vv[1].tex_coord.x = u1; vv[1].tex_coord.y = vTop;
+                    vv[2].tex_coord.x = u1; vv[2].tex_coord.y = vBot;
+                    vv[3].tex_coord.x = u0; vv[3].tex_coord.y = vBot;
                     FlowStrip s;
                     s.card = ci;
                     s.seq = (int)out.size();
@@ -6692,7 +6711,12 @@ if (shadowOn) {
 
         // Every strip of every card, reflections and covers as separate passes.
         std::vector<FlowStrip> reflStrips, coverStrips;
-        if (g.reflH > 0) emitStrips(true, reflTex, reflStrips);
+        if (g.reflH > 0) {
+            // The live frame texture, when one plays, needs the mirror
+            // treatment in the reflected pass (see emitStrips).
+            SDL_Texture* vidTex = gVideo.playing() ? gVideo.texture() : nullptr;
+            emitStrips(true, reflTex, reflStrips, vidTex);
+        }
         emitStrips(false, coverTex, coverStrips);
         // Draw order, per whole card, far to near: the carousel sorts by the
         // card's depth (its deck is a real 3D line of covers, so depth order is
