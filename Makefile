@@ -39,14 +39,24 @@ ifeq ($(SDL_LIBS),)
   endif
 endif
 
+# Video previews: the focused cover-flow card plays its clip through an
+# ffmpeg subprocess (src/video.h). 1 = compile in (the default - the pipe
+# backend links nothing extra, and a missing/broken ffmpeg binary at runtime
+# just means the still cover stays); 0 = compile out entirely (null object,
+# the launcher behaves exactly as before).
+VIDEO ?= 1
+ifeq ($(VIDEO),1)
+  VIDEO_FLAGS := -DLAUNCHER_VIDEO
+endif
+
 # Phase 1: the launcher plus the menu and view panels. Restore the full list as
 # more sources land: src/ui.cpp src/rom.cpp src/cover.cpp
 SRCS = src/main.cpp src/menu.cpp src/view.cpp
-HDRS = src/lib.h src/ui.h src/config.h src/alias.h src/menu.h src/view.h src/wifi.h src/bluetooth.h src/music.h src/api.h
+HDRS = src/lib.h src/ui.h src/config.h src/alias.h src/menu.h src/view.h src/wifi.h src/bluetooth.h src/music.h src/api.h src/video.h
 
 launcher: $(SRCS) $(HDRS)
 	@mkdir -p $(BUILD_DIR)
-	$(CXX) $(STD) $(CXXFLAGS) $(CFLAGS) $(SDL_CFLAGS) -o $(BUILD_DIR)/launcher $(SRCS) $(SDL_LIBS) $(LDFLAGS)
+	$(CXX) $(STD) $(CXXFLAGS) $(CFLAGS) $(SDL_CFLAGS) $(VIDEO_FLAGS) -o $(BUILD_DIR)/launcher $(SRCS) $(SDL_LIBS) $(LDFLAGS)
 
 run: launcher
 	./$(BUILD_DIR)/launcher

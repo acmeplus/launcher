@@ -28,6 +28,7 @@
 #include "view.h"
 #include "music.h"
 #include "api.h"
+#include "video.h"
 
 // ================================================================== config
 
@@ -111,6 +112,13 @@ struct AppConfig {
     bool apiEnabled = true;
     int apiPort = 8080;
     std::string apiBind = "127.0.0.1";
+    // Video previews ([video] section): the focused cover-flow card plays its
+    // clip's video instead of the still cover. Silent; the ffmpeg-subprocess
+    // backend (src/video.h) degrades to the cover when no clip, no binary or
+    // a broken file is all there is.
+    bool videoEnabled = true;
+    int videoDelayMs = 450;   // how long the selection settles before a clip starts
+    int videoThreads = 2;     // ffmpeg decoder threads; the renderer keeps the rest
     bool showHints = true;      // controller hint bar at the bottom of every view
     // config.ini [settings] hintShade / hintShadeAlpha: the hint bar sits on a
     // borderless band whose alpha ramps down to the bottom of the screen, so the
@@ -590,6 +598,22 @@ static void parseSettings(const std::string& baseDir, AppConfig& cfg) {
                 std::string v = trim(found->second);
                 if (!v.empty()) cfg.apiBind = v;
             }
+        }
+        // [video]: preview playback of the focused card's clip.
+        auto vidIt = ini.find("video");
+        if (vidIt != ini.end()) {
+            const auto& v = vidIt->second;
+            auto found = v.find("enabled");
+            if (found != v.end()) {
+                std::string s = lower(trim(found->second));
+                cfg.videoEnabled = !(s == "0" || s == "false" || s == "no" || s == "off");
+            }
+            found = v.find("delay");
+            if (found != v.end())
+                cfg.videoDelayMs = clampi(std::atoi(found->second.c_str()), 0, 5000);
+            found = v.find("threads");
+            if (found != v.end())
+                cfg.videoThreads = clampi(std::atoi(found->second.c_str()), 1, 4);
         }
         // [launch]: how a game is started. emulatorlauncher is the knulli
         // configgen front end (the same one ES uses); the daemon it hands the
@@ -1474,6 +1498,7 @@ static void initVolume(AppConfig& cfg) {
 // blocks in launchGame(), so the music is halted around it - the emulator
 // owns the audio then.
 static MusicPlayer gMusic;
+static VideoPreview gVideo;
 
 static void setMusicEnabled(AppConfig& cfg, bool on) {
     gMusicOn = on ? 1 : 0;
@@ -3164,6 +3189,30 @@ static bool isArtDir(const std::string& name) {
     std::string n = lower(name);
     for (auto d : artDirs) if (n == d) return true;
     return false;
+}
+
+// The clip a rom's video preview plays, "" when it has none. KNULLI/ES keep
+// them as <system>/videos/<stem>-video.mp4; a plain <stem>.mp4 in the video
+// or cover directory is accepted too, so hand-assembled collections work.
+// Exact stem matches only - the scraped names come from the rom names.
+static std::string findVideoClip(const std::string& romsDir, const SystemConfig& sys,
+                                 const std::string& romName) {
+    const std::string stem = pathStem(romName);
+    if (stem.empty()) return "";
+    const std::string sysDir = joinPath(romsDir, sys.name);
+    const std::string coverDir = sys.coverDir.empty() ? "media" : sys.coverDir;
+    const std::string dirs[] = {
+        joinPath(sysDir, "videos"),
+        joinPath(joinPath(sysDir, coverDir), "videos"),
+        joinPath(sysDir, coverDir),
+        sysDir};
+    for (const std::string& d : dirs) {
+        std::string p = joinPath(d, stem + "-video.mp4");
+        if (isFile(p)) return p;
+        p = joinPath(d, stem + ".mp4");
+        if (isFile(p)) return p;
+    }
+    return "";
 }
 
 static bool extMatches(const std::string& ext, const std::vector<std::string>& valid) {
@@ -6625,6 +6674,21 @@ if (shadowOn) {
             reflTex[i] = st.covers.reflection(hsh, rw, rh);
             if (!reflTex[i] || rw <= 0 || rh <= 0) reflTex[i] = nullptr;
         }
+        // Video preview: while the focused title's clip plays, its card shows
+        // the live frame instead of the still cover. The reflection pass
+        // reuses the same texture - the mirrored geometry reads as a
+        // reflection of the video, and it stays in sync for free. Side cards
+        // keep their still covers: one decoder, one animating card.
+        if (gVideo.playing()) {
+            if (SDL_Texture* vt = gVideo.texture()) {
+                for (size_t i = 0; i < cards.size(); ++i) {
+                    if (st.roms[cards[i].rom] == gVideo.rom()) {
+                        coverTex[i] = vt;
+                        if (g.reflH > 0) reflTex[i] = vt;
+                    }
+                }
+            }
+        }
 
         // Every strip of every card, reflections and covers as separate passes.
         std::vector<FlowStrip> reflStrips, coverStrips;
@@ -8237,6 +8301,12 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "api: cannot bind %s:%d (%s) - continuing without the control API\n",
                          cfg.apiBind.c_str(), cfg.apiPort, std::strerror(errno));
     }
+    // Video preview state: the focus key (system/rom) the settle timer runs
+    // on, when the clip may start, and the titles whose clip is missing or
+    // broken this focus (no clip is retried until the focus moves on).
+    std::string vidFocusKey;
+    Uint64 vidSettleAt = 0;
+    std::vector<std::string> vidFailed;
 
     while (running) {
         Uint64 tNow = SDL_GetPerformanceCounter();
@@ -8430,6 +8500,58 @@ int main(int argc, char** argv) {
         // the main thread, with direct access to the app state; /api/input
         // keys join the inject list above and fire from the next frame on.
         if (apiServer.running()) apiServer.poll(apiHandler);
+
+        // Video previews: settle-triggered playback of the focused card's
+        // clip - cover flow only, one video at a time. A focus change (or the
+        // fan being hidden) restarts the settle timer; once it elapses the
+        // clip starts, and a title whose clip is missing or broken is left
+        // alone until the focus moves on. The pump thread does the decoding;
+        // this loop only decides when a clip may run.
+        {
+            const bool flowVisible =
+                cfg.videoEnabled && appState.mode == AppState::Mode::RomList &&
+                appState.coverFlowView && !appState.roms.empty() &&
+                !appState.menu.isVisible();
+            std::string focusKey;
+            if (flowVisible) {
+                const std::string curRom =
+                    appState.roms[std::clamp(appState.idx, 0, (int)appState.roms.size() - 1)];
+                focusKey = appState.curSystem + "/" + curRom;
+            }
+            if (!flowVisible) {
+                gVideo.stop();
+                vidFocusKey.clear();
+            } else if (focusKey != vidFocusKey) {
+                vidFocusKey = focusKey;
+                vidFailed.clear();
+                vidSettleAt = SDL_GetPerformanceCounter() +
+                              (Uint64)((float)cfg.videoDelayMs * (float)freq / 1000.0f);
+                gVideo.stop();
+            } else if (!gVideo.playing()) {
+                const bool tried =
+                    std::find(vidFailed.begin(), vidFailed.end(), focusKey) != vidFailed.end();
+                if (gVideo.dead()) {
+                    // The clip died on its own (broken file, unsupported
+                    // codec, no ffmpeg binary): give up on it for this focus.
+                    if (!tried) vidFailed.push_back(focusKey);
+                    gVideo.stop();
+                } else if (!tried && appState.curSysConfig &&
+                           SDL_GetPerformanceCounter() >= vidSettleAt) {
+                    const std::string curRom = focusKey.substr(focusKey.find('/') + 1);
+                    const std::string clip =
+                        findVideoClip(cfg.romsDir, *appState.curSysConfig, curRom);
+                    if (clip.empty()) {
+                        vidFailed.push_back(focusKey);
+                    } else {
+                        const CoverFlowGeom g =
+                            coverFlowGeom(cfg, appState.curSysConfig, viewSettings(appState));
+                        if (!gVideo.begin(clip, curRom, ren, g.maxW, g.maxH, cfg.videoThreads))
+                            vidFailed.push_back(focusKey);
+                    }
+                }
+            }
+        }
+        gVideo.tick(ren);
         // select + d-pad up/down is the global volume shortcut, and select + d-pad
         // left/right the backlight shortcut. Both are handled before the menu and
         // the view panel so they work from every screen, and readGamepad already
@@ -8632,8 +8754,13 @@ int main(int argc, char** argv) {
             // audio: halt the background music before the fork so it cannot play
             // over the game, and pick it up again when the emulator exits.
             gMusic.halt();
+            gVideo.halt();
             int code = launchGame(cfg.launch, gi, padInfo(pad));
             gMusic.resume();
+            // The fan is on screen again: give the preview its settle beat
+            // instead of respawning the clip the instant the emulator exits.
+            vidSettleAt = SDL_GetPerformanceCounter() +
+                          (Uint64)((float)cfg.videoDelayMs * (float)freq / 1000.0f);
             double secs = (double)(SDL_GetPerformanceCounter() - tLaunch) / freq;
             std::printf("launch %s/%s -> %d (%.2f s)\n", gi.system.c_str(), gi.name.c_str(), code, secs);
             appState.lastLaunchCode = code;
@@ -8690,6 +8817,7 @@ int main(int argc, char** argv) {
     appState.backgrounds.dispose();
     pad.close();
     gMusic.shutdown();
+    gVideo.stop();
     apiServer.stop();
     SDL_DestroyRenderer(ren);
     SDL_DestroyWindow(win);
