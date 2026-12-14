@@ -3192,9 +3192,12 @@ static bool isArtDir(const std::string& name) {
 }
 
 // The clip a rom's video preview plays, "" when it has none. KNULLI/ES keep
-// them as <system>/videos/<stem>-video.mp4; a plain <stem>.mp4 in the video
-// or cover directory is accepted too, so hand-assembled collections work.
-// Exact stem matches only - the scraped names come from the rom names.
+// them as <system>/videos/<stem>-video.mp4; ES-DE-style collections put them
+// in media/videos (a sibling of the cover dir - KNULLI ships cover_dir =
+// media/images, so that path is not derivable from coverDir alone); a plain
+// <stem>.mp4 in the video or cover directory is accepted too, so
+// hand-assembled collections work. Exact stem matches only - the scraped
+// names come from the rom names.
 static std::string findVideoClip(const std::string& romsDir, const SystemConfig& sys,
                                  const std::string& romName) {
     const std::string stem = pathStem(romName);
@@ -3204,6 +3207,7 @@ static std::string findVideoClip(const std::string& romsDir, const SystemConfig&
     const std::string dirs[] = {
         joinPath(sysDir, "videos"),
         joinPath(joinPath(sysDir, coverDir), "videos"),
+        joinPath(sysDir, "media/videos"),
         joinPath(sysDir, coverDir),
         sysDir};
     for (const std::string& d : dirs) {
