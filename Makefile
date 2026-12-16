@@ -52,7 +52,7 @@ endif
 # Phase 1: the launcher plus the menu and view panels. Restore the full list as
 # more sources land: src/ui.cpp src/rom.cpp src/cover.cpp
 SRCS = src/main.cpp src/menu.cpp src/view.cpp
-HDRS = src/lib.h src/ui.h src/config.h src/alias.h src/menu.h src/view.h src/wifi.h src/bluetooth.h src/music.h src/api.h src/video.h
+HDRS = src/lib.h src/ui.h src/config.h src/alias.h src/menu.h src/view.h src/wifi.h src/bluetooth.h src/music.h src/api.h src/video.h src/display.h
 
 launcher: $(SRCS) $(HDRS)
 	@mkdir -p $(BUILD_DIR)
