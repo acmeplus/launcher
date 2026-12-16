@@ -7462,6 +7462,75 @@ static void releaseViewMemory(AppState& st) {
 #endif
 }
 
+// =================================================================== display handoff
+
+// KMSDRM holds DRM master, and a Vulkan/KMS emulator cannot modeset while we
+// hold it: with the launcher up, retroarch dies at "[Vulkan] Failed to create
+// KHR_display surface". The knulli SDL2's kmsdrm driver is built for exactly
+// this coexistence: KMSDRM_InitDisplays() drops master right after probing
+// ("Block for Vulkan compatibility"), and master is taken again per window -
+// KMSDRM_CreateWindow() -> GBMInit() sets master, KMSDRM_DestroyWindow() ->
+// GBMDeinit() drops it (or closes the fd) for the last window. So handing the
+// display over is just destroying window + renderer: every texture dies with
+// the renderer (releaseViewMemory, ui.releaseGpu and gVideo.halt have already
+// dropped their caches), master goes with the window, and everything
+// renderer-bound is re-pointed and reloaded from disk when the game exits.
+// The video subsystem itself (display list, evdev) stays up - no re-probing,
+// which matters because the driver pins one connector (/var/run/drmConn) and
+// re-probing after a Vulkan session is not reliable.
+static void releaseDisplay(SDL_Window*& win, SDL_Renderer*& ren, UI& ui) {
+    ui.releaseGpu();          // text textures; the TTF faces are CPU-side
+    SDL_DestroyRenderer(ren); // takes every remaining texture with it
+    ren = nullptr;
+    SDL_DestroyWindow(win);   // last window -> GBMDeinit -> DRM master released
+    win = nullptr;
+}
+
+// Rebuild window + renderer after the emulator is gone. Window creation takes
+// DRM master again (GBMInit) and modesets the panel; retry for a couple of
+// seconds in case the device is slow to hand it back. Hints (render driver,
+// scale quality, X11 EGL) are process-global, so the same creation path as
+// startup applies.
+static bool acquireDisplay(SDL_Window*& win, SDL_Renderer*& ren, UI& ui,
+                           const AppConfig& cfg) {
+    const bool dbg = getenv("LAUNCHER_DEBUG") != nullptr;
+    for (int attempt = 0;; attempt++) {
+        if (attempt > 0) {
+            if (attempt >= 8) return false;
+            SDL_Delay(250);
+        }
+        win = SDL_CreateWindow(
+            "emulation launcher", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
+            cfg.logicalW * cfg.windowScale, cfg.logicalH * cfg.windowScale,
+            SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
+        if (!win) {
+            if (dbg)
+                std::fprintf(stderr, "display: acquire %d: window failed: %s\n",
+                             attempt, SDL_GetError());
+            continue;
+        }
+        ren = SDL_CreateRenderer(win, -1,
+                                 SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
+        if (!ren) ren = SDL_CreateRenderer(win, -1, 0);
+        if (ren) break;
+        if (dbg)
+            std::fprintf(stderr, "display: acquire %d: renderer failed: %s\n",
+                         attempt, SDL_GetError());
+        SDL_DestroyWindow(win);
+        win = nullptr;
+    }
+    SDL_RenderSetLogicalSize(ren, cfg.logicalW, cfg.logicalH);
+    SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
+    ui.ren = ren;
+    if (getenv("LAUNCHER_DEBUG")) {
+        SDL_RendererInfo ri{};
+        SDL_GetRendererInfo(ren, &ri);
+        std::fprintf(stderr, "display: re-acquired renderer=%s\n",
+                     ri.name ? (const char*)ri.name : "?");
+    }
+    return true;
+}
+
 static void reloadViewMemory(AppState& st, const AppConfig& cfg) {
     if (st.mode != AppState::Mode::RomList || st.curSysConfig == nullptr) return;
     st.allRoms = getRoms(joinPath(st.baseDir, st.curSystem), *st.curSysConfig);
@@ -8846,7 +8915,23 @@ int main(int argc, char** argv) {
             // over the game, and pick it up again when the emulator exits.
             gMusic.halt();
             gVideo.halt();
+            // And so does the display: KMSDRM holds DRM master, and the
+            // emulator's Vulkan/KMS stack cannot modeset beside it. Destroy
+            // window + renderer - on knulli's kmsdrm that drops DRM master
+            // (GBMDeinit), which is all the handover needs - and rebuild it
+            // when the game exits.
+            releaseDisplay(win, ren, ui);
             int code = launchGame(cfg.launch, gi, padInfo(pad));
+            if (!acquireDisplay(win, ren, ui, cfg)) {
+                std::fprintf(stderr, "display: re-acquire failed after launch: %s\n",
+                             SDL_GetError());
+                appState.lastLaunchCode = code;
+                break;   // blind launcher is useless; resume.ini brings us back
+            }
+            // Every texture cache died with the old renderer; point the
+            // loaders at the new one and let them reload from disk on demand.
+            appState.covers.setRenderer(ren);
+            appState.backgrounds.setRenderer(ren);
             gMusic.resume();
             // The fan is on screen again: give the preview its settle beat
             // instead of respawning the clip the instant the emulator exits.
@@ -8910,8 +8995,9 @@ int main(int argc, char** argv) {
     gMusic.shutdown();
     gVideo.stop();
     apiServer.stop();
-    SDL_DestroyRenderer(ren);
-    SDL_DestroyWindow(win);
+    // ren/win are null if a post-launch display re-acquire failed.
+    if (ren) SDL_DestroyRenderer(ren);
+    if (win) SDL_DestroyWindow(win);
     SDL_Quit();
     return 0;
 }

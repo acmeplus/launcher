@@ -199,6 +199,16 @@ struct UI {
         return fonts[(int)Face::DISPLAY] || fonts[(int)Face::BODY];
     }
 
+    // Display handoff (launching a game on KMSDRM): destroy every GPU object
+    // but keep the CPU-side font handles - SDL_ttf faces are renderer-
+    // independent, and the text cache refills from them on the next draws.
+    void releaseGpu() {
+        for (auto& kv : textCache) {
+            if (kv.second.tex) SDL_DestroyTexture(kv.second.tex);
+        }
+        textCache.clear();
+    }
+
     void shutdown() {
         for (auto& kv : textCache) {
             if (kv.second.tex) SDL_DestroyTexture(kv.second.tex);

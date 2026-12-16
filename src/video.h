@@ -91,8 +91,16 @@ public:
     const std::string& rom() const { return rom_; }
 
     // Bracket a blocking launchGame(): no decoder should be alive (and none
-    // should be spawned) while the emulator owns the machine.
-    void halt() { stop(); }
+    // should be spawned) while the emulator owns the machine. The display
+    // handoff destroys the launcher's renderer right after this call, and the
+    // frame texture belongs to it - drop it here so the next begin() cannot
+    // destroy a dangling pointer.
+    void halt() {
+        stop();
+        if (tex_) { SDL_DestroyTexture(tex_); tex_ = nullptr; }
+        texRen_ = nullptr;
+        uploaded_ = false;
+    }
 
     static constexpr bool kCompiledIn = true;
 
