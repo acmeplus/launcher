@@ -271,6 +271,14 @@ struct UI {
     void rect(int x, int y, int w, int h, Col c) {
         SDL_SetRenderDrawColor(ren, c.r, c.g, c.b, c.a);
         SDL_Rect rc{x, y, w, h};
+        if (c.a == 255) {   // opaque: a plain fill, not a blend per pixel
+            SDL_BlendMode was = SDL_BLENDMODE_BLEND;
+            SDL_GetRenderDrawBlendMode(ren, &was);
+            SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_NONE);
+            SDL_RenderFillRect(ren, &rc);
+            SDL_SetRenderDrawBlendMode(ren, was);
+            return;
+        }
         SDL_RenderFillRect(ren, &rc);
     }
 

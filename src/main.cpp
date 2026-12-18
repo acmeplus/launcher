@@ -291,6 +291,11 @@ static void parseDisplay(const std::string& baseDir, AppConfig& cfg) {
         gDisplay.opt.output = (o == "sdl" || o == "fbdev") ? o : "auto";
     }
     if (d.count("fbdev")) gDisplay.opt.fbdev = trim(d["fbdev"]);
+    if (d.count("fbmem")) gDisplay.opt.fbmem = trim(d["fbmem"]);
+    if (d.count("vsync")) gDisplay.opt.vsync = trim(d["vsync"]);
+    if (d.count("cores")) gDisplay.opt.cores = lower(trim(d["cores"]));
+    // before any thread starts, so every one inherits it
+    if (gDisplay.opt.cores == "fastest") Display::useFastestCores();
     if (d.count("width"))  { cfg.logicalW = clampi(std::atoi(d["width"].c_str()), 1, 4096); cfg.displayFromConfig = true; }
     if (d.count("height")) { cfg.logicalH = clampi(std::atoi(d["height"].c_str()), 1, 4096); cfg.displayFromConfig = true; }
     // Window size = logical size * scale. 1 is what a handheld screen wants.
@@ -340,6 +345,11 @@ static uint32_t parseHighlightColor(const std::string& raw, uint32_t fallback) {
     return fallback;
 }
 
+// ES-DE's own folders, outside the roms: [settings] mediaDir (downloaded_media:
+// <mediaDir>/<system>/miximages/<rom>.png and the other kinds beside it) and
+// gamelistDir (<gamelistDir>/<system>/gamelist.xml). Empty: only the roms folder.
+static std::string gMediaDir, gGamelistDir;
+
 static void parseSettings(const std::string& baseDir, AppConfig& cfg) {
     cfg.baseDir = baseDir;
     std::string configPath = joinPath(baseDir, "config.ini");
@@ -377,6 +387,10 @@ static void parseSettings(const std::string& baseDir, AppConfig& cfg) {
                     cfg.defaultCoverDir = coverDir.substr(start, end - start + 1);
                 }
             }
+            if (settings.count("mediaDir")) gMediaDir = trim(settings["mediaDir"]);
+            if (settings.count("gamelistDir")) gGamelistDir = trim(settings["gamelistDir"]);
+            if (!gMediaDir.empty() && gMediaDir[0] != '/') gMediaDir = joinPath(baseDir, gMediaDir);
+            if (!gGamelistDir.empty() && gGamelistDir[0] != '/') gGamelistDir = joinPath(baseDir, gGamelistDir);
             if (settings.count("coverStyle") || settings.count("art")) {
                 const std::string& style = settings.count("coverStyle") ? settings["coverStyle"] : settings["art"];
                 cfg.defaultArtOrder = splitList(style);
@@ -2357,6 +2371,10 @@ static const std::unordered_map<std::string, RomMeta>& gameListFor(const std::st
     auto it = cache.find(system);
     if (it != cache.end()) return it->second;
     std::string path = joinPath(joinPath(romsDir, system), "gamelist.xml");
+    if (!gGamelistDir.empty()) {   // ES-DE keeps its gamelists apart from the roms
+        std::string es = joinPath(joinPath(gGamelistDir, system), "gamelist.xml");
+        if (fileExists(es)) path = es;
+    }
     auto games = loadGameList(path);
     if (getenv("LAUNCHER_DEBUG"))
         std::printf("gamelist %s: %zu entries\n", path.c_str(), games.size());
@@ -2584,10 +2602,18 @@ struct CoverLoader {
             auto addDir = [&](const std::string& d) {
                 if (isDirectory(d) && dirHasImage(d)) src.dirs.push_back(d);
             };
+            // ES-DE's downloaded_media for this system, when [settings] mediaDir is set
+            const std::string esDir = gMediaDir.empty() ? "" : joinPath(gMediaDir, sys.name);
             if (subs.empty()) {
+                if (!esDir.empty()) {   // "title": ES-DE's miximages, then its covers
+                    addDir(joinPath(esDir, "miximages"));
+                    addDir(joinPath(esDir, "covers"));
+                }
                 addDir(joinPath(sysDir, coverDir));
                 addDir(sysDir);
             } else {
+                if (!esDir.empty())
+                    for (const auto& sub : subs) addDir(joinPath(esDir, sub));
                 for (const auto& sub : subs) {
                     std::string a = joinPath(sysDir, joinPath(coverDir, sub));
                     std::string b = joinPath(sysDir, sub);
@@ -2647,6 +2673,14 @@ struct CoverLoader {
         //   <systemArtDir>/<system>/logo.png         (e.g. the EmulationStation
         //                                            theme logos on knulli)
         // Nothing found -> the caller draws the system name as the tile art.
+        // Looked up once per title: hits and misses are both cached, and the
+        // search below (a fuzzy match against every file in the art folders,
+        // thousands with ES-DE's downloaded_media) must not run every frame.
+        uint32_t h = fnv1a(sys.name) * 131u + fnv1a(romName);
+        {
+            auto it = texCache.find(h);
+            if (it != texCache.end()) return it->second;  // nullptr results are cached too
+        }
         std::string path;
         if (romName == sys.name) {
             const char* exts[] = {".png", ".jpg", ".jpeg", ".webp", ".bmp"};
@@ -2683,9 +2717,6 @@ struct CoverLoader {
             if (!path.empty() && !fileExists(path)) path.clear();
         }
         if (path.empty()) path = findCoverPath(romsDir, sys, romName);
-        uint32_t h = fnv1a(sys.name) * 131u + fnv1a(romName);
-        auto it = texCache.find(h);
-        if (it != texCache.end()) return it->second;  // nullptr results are cached too
         if (path.empty()) {
             if (getenv("LAUNCHER_DEBUG")) std::fprintf(stderr, "cover not found for %s\n", romName.c_str());
             texCache[h] = nullptr;  // remember the miss: no re-scan every frame
@@ -3325,6 +3356,12 @@ static void updateScene(Scene& s, const InputFrame& in, double dt) {
 // Procedural fallback background: a smooth vertical gradient.
 static void drawGradient(SDL_Renderer* ren, int W, int H, Col top, Col bot) {
     if (!ren) return;
+    // Opaque rows: a plain fill. Left in blend mode, the software renderer
+    // blends every pixel of the screen for nothing (half a frame's time on a
+    // handheld with no GPU).
+    SDL_BlendMode was = SDL_BLENDMODE_BLEND;
+    SDL_GetRenderDrawBlendMode(ren, &was);
+    SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_NONE);
     SDL_Rect rc{0, 0, W, 1};
     for (int y = 0; y < H; y++) {
         double t = H > 1 ? (double)y / (double)(H - 1) : 0.0;
@@ -3333,6 +3370,7 @@ static void drawGradient(SDL_Renderer* ren, int W, int H, Col top, Col bot) {
         SDL_SetRenderDrawColor(ren, c.r, c.g, c.b, 255);
         SDL_RenderFillRect(ren, &rc);
     }
+    SDL_SetRenderDrawBlendMode(ren, was);
 }
 
 static void drawScene(SDL_Renderer* ren, const AppConfig& cfg, const Scene& s, const InputFrame& in) {
