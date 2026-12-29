@@ -66,11 +66,11 @@ inline std::vector<std::string> splitList(const std::string& s) {
 inline const std::vector<std::pair<std::string, std::vector<std::string>>>& artKinds() {
     static const std::vector<std::pair<std::string, std::vector<std::string>>> kinds = {
         {"title",   {}},                              // <coverDir>/<rom>.png
-        {"snap",    {"images", "snap", "snaps", "screenshots"}},
-        {"box",     {"box", "boxarts", "boxes"}},
+        {"snap",    {"images", "snap", "snaps", "screenshots", "titlescreens"}},
+        {"box",     {"box", "boxarts", "boxes", "covers", "3dboxes"}},
         {"marquee", {"marquee", "marquees"}},
         {"logo",    {"wheel", "logos", "logo"}},
-        {"cart",    {"carts", "cartridges"}},
+        {"cart",    {"carts", "cartridges", "physicalmedia"}},
     };
     return kinds;
 }

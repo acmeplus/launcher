@@ -29,6 +29,7 @@
 #include "music.h"
 #include "api.h"
 #include "video.h"
+#include "display.h"
 
 // ================================================================== config
 
@@ -273,11 +274,28 @@ static std::string resolveBaseDir(const std::string& cliBase) {
     return stripSlash(exeDir) + "/../";
 }
 
+// Rotation and the output path (src/display.h).
+static Display gDisplay;
+
 static void parseDisplay(const std::string& baseDir, AppConfig& cfg) {
     auto ini = parseIni(joinPath(baseDir, "config.ini"));
     auto it = ini.find("display");
     if (it == ini.end()) return;
     auto& d = it->second;
+    if (d.count("rotate")) {
+        int r = ((std::atoi(d["rotate"].c_str()) % 360) + 360) % 360;
+        gDisplay.opt.rotate = (r == 90 || r == 180 || r == 270) ? r : 0;
+    }
+    if (d.count("output")) {
+        std::string o = lower(trim(d["output"]));
+        gDisplay.opt.output = (o == "sdl" || o == "fbdev") ? o : "auto";
+    }
+    if (d.count("fbdev")) gDisplay.opt.fbdev = trim(d["fbdev"]);
+    if (d.count("fbmem")) gDisplay.opt.fbmem = trim(d["fbmem"]);
+    if (d.count("vsync")) gDisplay.opt.vsync = trim(d["vsync"]);
+    if (d.count("cores")) gDisplay.opt.cores = lower(trim(d["cores"]));
+    // before any thread starts, so every one inherits it
+    if (gDisplay.opt.cores == "fastest") Display::useFastestCores();
     if (d.count("width"))  { cfg.logicalW = clampi(std::atoi(d["width"].c_str()), 1, 4096); cfg.displayFromConfig = true; }
     if (d.count("height")) { cfg.logicalH = clampi(std::atoi(d["height"].c_str()), 1, 4096); cfg.displayFromConfig = true; }
     // Window size = logical size * scale. 1 is what a handheld screen wants.
@@ -327,6 +345,11 @@ static uint32_t parseHighlightColor(const std::string& raw, uint32_t fallback) {
     return fallback;
 }
 
+// ES-DE's own folders, outside the roms: [settings] mediaDir (downloaded_media:
+// <mediaDir>/<system>/miximages/<rom>.png and the other kinds beside it) and
+// gamelistDir (<gamelistDir>/<system>/gamelist.xml). Empty: only the roms folder.
+static std::string gMediaDir, gGamelistDir;
+
 static void parseSettings(const std::string& baseDir, AppConfig& cfg) {
     cfg.baseDir = baseDir;
     std::string configPath = joinPath(baseDir, "config.ini");
@@ -364,6 +387,10 @@ static void parseSettings(const std::string& baseDir, AppConfig& cfg) {
                     cfg.defaultCoverDir = coverDir.substr(start, end - start + 1);
                 }
             }
+            if (settings.count("mediaDir")) gMediaDir = trim(settings["mediaDir"]);
+            if (settings.count("gamelistDir")) gGamelistDir = trim(settings["gamelistDir"]);
+            if (!gMediaDir.empty() && gMediaDir[0] != '/') gMediaDir = joinPath(baseDir, gMediaDir);
+            if (!gGamelistDir.empty() && gGamelistDir[0] != '/') gGamelistDir = joinPath(baseDir, gGamelistDir);
             if (settings.count("coverStyle") || settings.count("art")) {
                 const std::string& style = settings.count("coverStyle") ? settings["coverStyle"] : settings["art"];
                 cfg.defaultArtOrder = splitList(style);
@@ -2344,6 +2371,10 @@ static const std::unordered_map<std::string, RomMeta>& gameListFor(const std::st
     auto it = cache.find(system);
     if (it != cache.end()) return it->second;
     std::string path = joinPath(joinPath(romsDir, system), "gamelist.xml");
+    if (!gGamelistDir.empty()) {   // ES-DE keeps its gamelists apart from the roms
+        std::string es = joinPath(joinPath(gGamelistDir, system), "gamelist.xml");
+        if (fileExists(es)) path = es;
+    }
     auto games = loadGameList(path);
     if (getenv("LAUNCHER_DEBUG"))
         std::printf("gamelist %s: %zu entries\n", path.c_str(), games.size());
@@ -2571,10 +2602,18 @@ struct CoverLoader {
             auto addDir = [&](const std::string& d) {
                 if (isDirectory(d) && dirHasImage(d)) src.dirs.push_back(d);
             };
+            // ES-DE's downloaded_media for this system, when [settings] mediaDir is set
+            const std::string esDir = gMediaDir.empty() ? "" : joinPath(gMediaDir, sys.name);
             if (subs.empty()) {
+                if (!esDir.empty()) {   // "title": ES-DE's miximages, then its covers
+                    addDir(joinPath(esDir, "miximages"));
+                    addDir(joinPath(esDir, "covers"));
+                }
                 addDir(joinPath(sysDir, coverDir));
                 addDir(sysDir);
             } else {
+                if (!esDir.empty())
+                    for (const auto& sub : subs) addDir(joinPath(esDir, sub));
                 for (const auto& sub : subs) {
                     std::string a = joinPath(sysDir, joinPath(coverDir, sub));
                     std::string b = joinPath(sysDir, sub);
@@ -2634,6 +2673,14 @@ struct CoverLoader {
         //   <systemArtDir>/<system>/logo.png         (e.g. the EmulationStation
         //                                            theme logos on knulli)
         // Nothing found -> the caller draws the system name as the tile art.
+        // Looked up once per title: hits and misses are both cached, and the
+        // search below (a fuzzy match against every file in the art folders,
+        // thousands with ES-DE's downloaded_media) must not run every frame.
+        uint32_t h = fnv1a(sys.name) * 131u + fnv1a(romName);
+        {
+            auto it = texCache.find(h);
+            if (it != texCache.end()) return it->second;  // nullptr results are cached too
+        }
         std::string path;
         if (romName == sys.name) {
             const char* exts[] = {".png", ".jpg", ".jpeg", ".webp", ".bmp"};
@@ -2670,9 +2717,6 @@ struct CoverLoader {
             if (!path.empty() && !fileExists(path)) path.clear();
         }
         if (path.empty()) path = findCoverPath(romsDir, sys, romName);
-        uint32_t h = fnv1a(sys.name) * 131u + fnv1a(romName);
-        auto it = texCache.find(h);
-        if (it != texCache.end()) return it->second;  // nullptr results are cached too
         if (path.empty()) {
             if (getenv("LAUNCHER_DEBUG")) std::fprintf(stderr, "cover not found for %s\n", romName.c_str());
             texCache[h] = nullptr;  // remember the miss: no re-scan every frame
@@ -3312,6 +3356,12 @@ static void updateScene(Scene& s, const InputFrame& in, double dt) {
 // Procedural fallback background: a smooth vertical gradient.
 static void drawGradient(SDL_Renderer* ren, int W, int H, Col top, Col bot) {
     if (!ren) return;
+    // Opaque rows: a plain fill. Left in blend mode, the software renderer
+    // blends every pixel of the screen for nothing (half a frame's time on a
+    // handheld with no GPU).
+    SDL_BlendMode was = SDL_BLENDMODE_BLEND;
+    SDL_GetRenderDrawBlendMode(ren, &was);
+    SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_NONE);
     SDL_Rect rc{0, 0, W, 1};
     for (int y = 0; y < H; y++) {
         double t = H > 1 ? (double)y / (double)(H - 1) : 0.0;
@@ -3320,6 +3370,7 @@ static void drawGradient(SDL_Renderer* ren, int W, int H, Col top, Col bot) {
         SDL_SetRenderDrawColor(ren, c.r, c.g, c.b, 255);
         SDL_RenderFillRect(ren, &rc);
     }
+    SDL_SetRenderDrawBlendMode(ren, was);
 }
 
 static void drawScene(SDL_Renderer* ren, const AppConfig& cfg, const Scene& s, const InputFrame& in) {
@@ -7480,8 +7531,13 @@ static void releaseViewMemory(AppState& st) {
 // re-probing after a Vulkan session is not reliable.
 static void releaseDisplay(SDL_Window*& win, SDL_Renderer*& ren, UI& ui) {
     ui.releaseGpu();          // text textures; the TTF faces are CPU-side
+    gDisplay.detach();        // the rotation canvas, if any
     SDL_DestroyRenderer(ren); // takes every remaining texture with it
     ren = nullptr;
+    if (gDisplay.fbMode()) {
+        gDisplay.closeFb();   // unmapped, and the console back in text mode
+        return;
+    }
     SDL_DestroyWindow(win);   // last window -> GBMDeinit -> DRM master released
     win = nullptr;
 }
@@ -7494,6 +7550,18 @@ static void releaseDisplay(SDL_Window*& win, SDL_Renderer*& ren, UI& ui) {
 static bool acquireDisplay(SDL_Window*& win, SDL_Renderer*& ren, UI& ui,
                            const AppConfig& cfg) {
     const bool dbg = getenv("LAUNCHER_DEBUG") != nullptr;
+    // The frame buffer had no window: open it again at the same logical size.
+    if (win == nullptr && SDL_GetCurrentVideoDriver() &&
+        std::string(SDL_GetCurrentVideoDriver()) == "dummy") {
+        int lw = cfg.logicalW, lh = cfg.logicalH;
+        ren = gDisplay.openFb(lw, lh, false);
+        if (!ren) return false;
+        SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
+        ui.ren = ren;
+        return true;
+    }
+    int winW = 0, winH = 0;
+    gDisplay.windowSize(cfg.logicalW, cfg.logicalH, cfg.windowScale, winW, winH);
     for (int attempt = 0;; attempt++) {
         if (attempt > 0) {
             if (attempt >= 8) return false;
@@ -7501,8 +7569,7 @@ static bool acquireDisplay(SDL_Window*& win, SDL_Renderer*& ren, UI& ui,
         }
         win = SDL_CreateWindow(
             "emulation launcher", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-            cfg.logicalW * cfg.windowScale, cfg.logicalH * cfg.windowScale,
-            SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
+            winW, winH, SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
         if (!win) {
             if (dbg)
                 std::fprintf(stderr, "display: acquire %d: window failed: %s\n",
@@ -7519,7 +7586,7 @@ static bool acquireDisplay(SDL_Window*& win, SDL_Renderer*& ren, UI& ui,
         SDL_DestroyWindow(win);
         win = nullptr;
     }
-    SDL_RenderSetLogicalSize(ren, cfg.logicalW, cfg.logicalH);
+    gDisplay.attach(ren, cfg.logicalW, cfg.logicalH);
     SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
     ui.ren = ren;
     if (getenv("LAUNCHER_DEBUG")) {
@@ -7872,9 +7939,34 @@ int main(int argc, char** argv) {
     // the rest of the system.
     applyKnulliControllerConfig();
 
+    // output = fbdev: SDL runs on its dummy video driver (events and pads
+    // only) and the frame buffer is the screen. output = auto falls back to
+    // that when no SDL video driver can open the display - on KMSDRM without
+    // GBM/EGL, for one.
+    if (gDisplay.opt.output == "fbdev") SDL_SetHint(SDL_HINT_VIDEODRIVER, "dummy");
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER) != 0) {
-        std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
-        return 1;
+        if (gDisplay.opt.output != "auto" || !gDisplay.fbAvailable()) {
+            std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
+            return 1;
+        }
+        std::fprintf(stderr, "display: no SDL video (%s), using %s\n", SDL_GetError(),
+                     gDisplay.opt.fbdev.c_str());
+        SDL_SetHint(SDL_HINT_VIDEODRIVER, "dummy");
+        if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER) != 0) {
+            std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
+            return 1;
+        }
+    }
+    // On the dummy driver there is no display to open: the frame buffer is it.
+    const char* vidNow = SDL_GetCurrentVideoDriver();
+    const bool fbOutput = vidNow && std::string(vidNow) == "dummy" && gDisplay.opt.output != "sdl";
+    SDL_Renderer* fbRen = nullptr;
+    if (fbOutput) {
+        fbRen = gDisplay.openFb(cfg.logicalW, cfg.logicalH, !cfg.displayFromConfig);
+        if (!fbRen) {
+            SDL_Quit();
+            return 1;
+        }
     }
 
     // Remote X11 sessions (ssh -X to XQuartz) cannot use the X11 backend's
@@ -7907,11 +7999,12 @@ int main(int argc, char** argv) {
 
     // No [display] in config.ini: use the panel's own mode so the UI fills the
     // screen instead of being letterboxed.
-    if (!cfg.displayFromConfig) {
+    // A panel mounted sideways (rotate = 90/270) is laid out turned.
+    if (!cfg.displayFromConfig && !fbOutput) {
         SDL_DisplayMode dm;
         if (SDL_GetDisplayMode(0, 0, &dm) == 0 && dm.w > 0 && dm.h > 0) {
-            cfg.logicalW = dm.w;
-            cfg.logicalH = dm.h;
+            cfg.logicalW = gDisplay.sideways() ? dm.h : dm.w;
+            cfg.logicalH = gDisplay.sideways() ? dm.w : dm.h;
         }
     }
 
@@ -7941,38 +8034,52 @@ int main(int argc, char** argv) {
         dump("hlist", cfg.themeLayout.horizontalArea);
     }
 
-    SDL_Window* win = SDL_CreateWindow(
-        "emulation launcher", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-        cfg.logicalW * cfg.windowScale, cfg.logicalH * cfg.windowScale,
-        SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
-    if (!win) {
-        std::fprintf(stderr, "window failed: %s\n", SDL_GetError());
-        gMusic.shutdown();
-        SDL_Quit();
-        return 1;
-    }
-    SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "0");
-    // Normal creation path: on X11 the hints above make SDL pick the
-    // opengles2 renderer over EGL (llvmpipe + plain X presents), which is the
-    // only combination that survives a remote/forwarded display; everywhere
-    // else the accelerated attempt proceeds as before.
-    SDL_Renderer* ren = SDL_CreateRenderer(win, -1,
-                                            SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
-    if (!ren) ren = SDL_CreateRenderer(win, -1, 0);
-    if (!ren) {
-        std::fprintf(stderr, "renderer failed: %s\n", SDL_GetError());
-        SDL_DestroyWindow(win);
-        gMusic.shutdown();
-        SDL_Quit();
-        return 1;
+    SDL_Window* win = nullptr;
+    SDL_Renderer* ren = fbRen;
+    if (!fbOutput) {
+        int winW = 0, winH = 0;
+        gDisplay.windowSize(cfg.logicalW, cfg.logicalH, cfg.windowScale, winW, winH);
+        win = SDL_CreateWindow(
+            "emulation launcher", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
+            winW, winH, SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
+        if (win) {
+            SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "0");
+            // Normal creation path: on X11 the hints above make SDL pick the
+            // opengles2 renderer over EGL (llvmpipe + plain X presents), which is the
+            // only combination that survives a remote/forwarded display; everywhere
+            // else the accelerated attempt proceeds as before.
+            ren = SDL_CreateRenderer(win, -1,
+                                     SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
+            if (!ren) ren = SDL_CreateRenderer(win, -1, 0);
+            if (!ren) {
+                std::fprintf(stderr, "renderer failed: %s\n", SDL_GetError());
+                SDL_DestroyWindow(win);
+                win = nullptr;
+            }
+        } else {
+            std::fprintf(stderr, "window failed: %s\n", SDL_GetError());
+        }
+        // The video driver came up but cannot draw (KMSDRM with GBM but no
+        // EGL, say): the frame buffer, at the logical size already worked out.
+        if (!ren && gDisplay.opt.output == "auto" && gDisplay.fbAvailable()) {
+            SDL_QuitSubSystem(SDL_INIT_VIDEO);
+            SDL_VideoInit("dummy");
+            ren = gDisplay.openFb(cfg.logicalW, cfg.logicalH, false);
+        }
+        if (!ren) {
+            gMusic.shutdown();
+            SDL_Quit();
+            return 1;
+        }
+        if (win) gDisplay.attach(ren, cfg.logicalW, cfg.logicalH);
     }
     if (getenv("LAUNCHER_DEBUG")) {
         SDL_RendererInfo ri{};
         SDL_GetRendererInfo(ren, &ri);
-        std::fprintf(stderr, "render: created renderer=%s\n",
-                     ri.name ? (const char*)ri.name : "?");
+        std::fprintf(stderr, "render: created renderer=%s%s rotate=%d\n",
+                     ri.name ? (const char*)ri.name : "?",
+                     gDisplay.fbMode() ? " (frame buffer)" : "", gDisplay.rotation());
     }
-    SDL_RenderSetLogicalSize(ren, cfg.logicalW, cfg.logicalH);
     SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
 
     GamepadState pad;
@@ -8888,7 +8995,7 @@ int main(int argc, char** argv) {
         drawLevelPanel(ui, cfg, appState, cfg.logicalW, cfg.logicalH, dt);
         bool starting = appState.playRequested && !appState.roms.empty();
         if (starting) drawLaunchPanel(ui, cfg, buildGameInfo(cfg, appState));
-        SDL_RenderPresent(ren);
+        gDisplay.present(ren);   // SDL_RenderPresent, turned / to the frame buffer
 
         // A on a rom: the frame above is on screen, and the launcher blocks in
         // launchGame() until the emulator finishes. When it comes back the view is
@@ -8996,7 +9103,9 @@ int main(int argc, char** argv) {
     gVideo.stop();
     apiServer.stop();
     // ren/win are null if a post-launch display re-acquire failed.
+    gDisplay.detach();
     if (ren) SDL_DestroyRenderer(ren);
+    if (gDisplay.fbMode()) gDisplay.closeFb();
     if (win) SDL_DestroyWindow(win);
     SDL_Quit();
     return 0;
